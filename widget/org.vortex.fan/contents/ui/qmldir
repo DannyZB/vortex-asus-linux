@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-only
+singleton Theme 1.0 Theme.qml
+Backend 1.0 Backend.qml
+Card 1.0 Card.qml
+Tile 1.0 Tile.qml
+Graph 1.0 Graph.qml

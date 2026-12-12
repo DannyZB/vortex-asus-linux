@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Vortex, stage 2 of the battery-clamp fix (stage 1 = vortex_ec auto_unclamp=1, in the kernel module).
+# Waits for /sys/devices/platform/vortex_ec/unclamp_status to leave "pending" (<= 15 s); if "failed" ->
+# full platform reset (reboot=pci, B1), at most once per 30 min (stamp in /var/lib/vortex). Not enabled by default.
+[Unit]
+Description=Vortex: B1 reboot (reboot=pci) if the EC clamp fix failed
+After=local-fs.target systemd-modules-load.service
+Before=display-manager.service
+ConditionPathExists=/sys/devices/platform/vortex_ec/unclamp_status
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/vortex/clamp-b1.sh
+TimeoutStartSec=30
+StateDirectory=vortex
+
+[Install]
+WantedBy=multi-user.target

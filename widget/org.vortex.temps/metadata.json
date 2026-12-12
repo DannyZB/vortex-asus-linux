@@ -1,0 +1,14 @@
+{
+    "KPlugin": {
+        "Authors": [ { "Name": "Timur Mirzoev" } ],
+        "Category": "System Information",
+        "Description": "CPU and GPU temperatures for the panel, from vortexd (never wakes the RTX)",
+        "Icon": "temperature-normal",
+        "Id": "org.vortex.temps",
+        "License": "GPL-2.0-only",
+        "Name": "Vortex Temperatures",
+        "Version": "0.1.0"
+    },
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

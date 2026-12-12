@@ -1,0 +1,14 @@
+{
+    "KPlugin": {
+        "Authors": [ { "Name": "Timur Mirzoev" } ],
+        "Category": "System Information",
+        "Description": "Fan control for ASUS Vivobook Pro 15 N6506MJ (vortexd)",
+        "Icon": "sensors-fan-symbolic",
+        "Id": "org.vortex.fan",
+        "License": "GPL-2.0-only",
+        "Name": "Vortex",
+        "Version": "0.3.0"
+    },
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

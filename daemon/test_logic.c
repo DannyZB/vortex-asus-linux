@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Unit tests for vortexd logic and config, no hardware. make test (ASan + UBSan). */
+#include <stdio.h>
+#include <string.h>
+#include "config.h"
+#include "logic.h"
+
+static int failures, checks;
+
+#define CHECK(cond, ...) do { \
+	checks++; \
+	if (!(cond)) { \
+		failures++; \
+		fprintf(stderr, "FAIL %s:%d: %s — ", __FILE__, __LINE__, #cond); \
+		fprintf(stderr, __VA_ARGS__); \
+		fputc('\n', stderr); \
+	} \
+} while (0)
+
+static struct vx_config cfg;
+static struct vx_state st;
+static uint64_t now;
+
+static void reset(enum vx_mode m)
+{
+	vx_config_defaults(&cfg);
+	vx_state_init(&st);
+	st.mode = m;
+	now = 1000000;
+}
+
+/* One tick: CPU °C (≤ -100 = read error), GPU °C (< 0 = none), on AC, RTX active, time step in ms. */
+static int step(double cpu, double gpu, bool ac, bool active, int dt)
+{
+	struct vx_input in = { 0 };
+
+	now += (uint64_t)dt;
+	in.cpu_ok = cpu > -100;
+	in.cpu_mc = (int)(cpu * 1000);
+	in.gpu_ok = gpu >= 0;
+	in.gpu_mc = (int)(gpu * 1000);
+	in.on_ac = ac;
+	in.gpu_active = active;
+	in.now_ms = now;
+	return vx_step(&st, &cfg, &in);
+}
+
+#define CPU(t) step((t), -1, true, false, 1000)
+
+static void test_curve(void)
+{
+	struct vx_curve *q, *b;
+
+	vx_config_defaults(&cfg);
+	q = &cfg.curve[VX_QUIET];
+	b = &cfg.curve[VX_BALANCE];
+	CHECK(vx_curve_eval(q, 59999) == 0, "silent below 60: stop");
+	CHECK(vx_curve_eval(q, 60000) == 15, "silent 60 °C = 15 %%, got %d", vx_curve_eval(q, 60000));
+	CHECK(vx_curve_eval(q, 65000) == 20, "silent 65 °C = 20 %%, got %d", vx_curve_eval(q, 65000));
+	CHECK(vx_curve_eval(q, 84000) == 55, "silent 84 °C = 55 %%, got %d", vx_curve_eval(q, 84000));
+	CHECK(vx_curve_eval(q, 89000) == 85, "silent 89 °C = 85 %%, got %d", vx_curve_eval(q, 89000));
+	CHECK(vx_curve_eval(q, 99000) == 100, "above the last point: its %%");
+	CHECK(vx_curve_eval(b, 20000) == 25, "balanced below the first point: its %% (like Windows)");
+	CHECK(vx_curve_eval(b, 66000) == 45, "balanced 66 °C = 45 %%, got %d", vx_curve_eval(b, 66000));
+	CHECK(vx_curve_eval(&cfg.curve[VX_GAMES], 85000) == 100, "gaming 85 °C = 100 %%");
+}
+
+static void test_quiet_start_stop(void)
+{
+	int i, p;
+
+	reset(VX_QUIET);
+	CHECK(CPU(55) == 0, "cold: 0 %%");
+	CHECK(CPU(59.9) == 0, "59.9 °C: still 0 %%");
+	p = CPU(61);
+	CHECK(p == 16, "61 °C: start at 16 %%, got %d", p);
+	/* hysteresis: a 4 °C drop changes nothing */
+	CHECK(CPU(57) == 16, "57 °C (within 5 °C): hold 16 %%");
+	/* drop below 56 °C: target 0, but 45 s minimum run, so hold min_pct 15 */
+	p = CPU(54);		/* 2 s after start */
+	CHECK(p == 15, "54 °C 2 s after start: minimum 15 %%, got %d", p);
+	for (i = 0; i < 42; i++)
+		p = CPU(54);	/* 44 s after start */
+	CHECK(p == 15, "54 °C, 44 s after start: still 15 %%, got %d", p);
+	p = CPU(54);		/* 45 s */
+	CHECK(p == 0, "54 °C, 45 s after start: stop, got %d", p);
+	/* heating again: start at once */
+	p = CPU(70);
+	CHECK(p == 25, "70 °C: 25 %% at once, got %d", p);
+}
+
+static void test_quiet_no_flapping(void)
+{
+	int i, p, changes = 0, last;
+
+	reset(VX_QUIET);
+	last = CPU(61);
+	/* oscillating 57..61 °C: the fan must not start/stop */
+	for (i = 0; i < 200; i++) {
+		p = CPU(i % 2 ? 57 : 61);
+		if ((p == 0) != (last == 0))
+			changes++;
+		last = p;
+	}
+	CHECK(changes == 0, "oscillating 57–61 °C: starts/stops %d", changes);
+	CHECK(last > 0, "fan is running");
+}
+
+static void test_smoothing(void)
+{
+	int p;
+
+	reset(VX_BALANCE);
+	CHECK(CPU(82) == 80, "balanced 82 °C = 80 %%");
+	p = CPU(45);		/* sharp drop: target (50 °C with hysteresis) = 28 %, slow-down −2 % per 1 s */
+	CHECK(p == 78, "−2 %% per 1 s, got %d", p);
+	p = CPU(45);
+	CHECK(p == 76, "another −2 %%, got %d", p);
+	p = step(45, -1, false, false, 2000);	/* on battery the tick is 2 s: −4 % */
+	CHECK(p == 72, "−4 %% per 2 s, got %d", p);
+	p = step(45, -1, true, false, 60000);	/* long gap (sleep): step capped at 5 s: −10 % */
+	CHECK(p == 62, "after a pause at most −10 %%, got %d", p);
+	p = CPU(90);
+	CHECK(p == 100, "up at once, got %d", p);
+}
+
+static void test_emergency_and_gpu(void)
+{
+	int p;
+
+	reset(VX_QUIET);
+	CHECK(CPU(50) == 0, "silent, 50 °C: stop");
+	p = CPU(95);
+	CHECK(p == 100 && st.reason == VX_R_EMERGENCY, "CPU 95 °C: emergency 100 %%, got %d", p);
+	p = CPU(80);
+	CHECK(p == 98, "after the emergency: smoothly down, got %d", p);
+
+	reset(VX_QUIET);
+	p = step(50, 90, true, true, 1000);
+	CHECK(p == 100 && st.reason == VX_R_EMERGENCY, "GPU 90 °C on AC, RTX active: 100 %%, got %d", p);
+	reset(VX_QUIET);
+	p = step(50, 90, false, true, 1000);
+	CHECK(p == 0 && !st.gpu_used, "on battery the GPU is ignored, got %d", p);
+	reset(VX_QUIET);
+	p = step(50, 90, true, false, 1000);
+	CHECK(p == 0 && !st.gpu_used, "RTX asleep: GPU ignored, got %d", p);
+	reset(VX_BALANCE);
+	p = step(50, 70, true, true, 1000);
+	CHECK(p == 52 && st.gpu_used, "max(CPU 50, GPU 70) = 70 °C → 52 %%, got %d", p);
+	reset(VX_BALANCE);
+	p = step(70, 50, true, true, 1000);
+	CHECK(p == 52, "max(CPU 70, GPU 50) = 70 °C → 52 %%, got %d", p);
+}
+
+static void test_sensor_fail(void)
+{
+	int p;
+
+	reset(VX_BALANCE);
+	CHECK(CPU(-200) == VX_OUT_AUTO, "first read failed: EC at once");
+	CHECK(CPU(72) == 55, "sensor back: 55 %%");
+	p = CPU(-200);
+	CHECK(p == 55 && st.reason == VX_R_HOLD, "1st error: hold 55 %%, got %d", p);
+	CHECK(CPU(-200) == 55, "2nd error: hold");
+	CHECK(CPU(-200) == VX_OUT_AUTO && st.reason == VX_R_SENSOR_FAIL, "3rd error: hand back to the EC");
+	CHECK(CPU(-200) == VX_OUT_AUTO, "and EC from then on");
+	p = CPU(72);
+	CHECK(p == 55, "sensor back: 55 %% again, got %d", p);
+
+	reset(VX_MANUAL);
+	st.manual_pct = 30;
+	CHECK(CPU(50) == 30, "manual 30 %%");
+	CPU(-200);
+	CPU(-200);
+	CHECK(CPU(-200) == VX_OUT_AUTO, "in manual mode too, 3 errors: EC");
+}
+
+static void test_manual_max_switch(void)
+{
+	int i, p = -1;
+
+	reset(VX_MANUAL);
+	st.manual_pct = 80;
+	CHECK(CPU(50) == 80, "manual 80 %%");
+	st.manual_pct = 20;
+	CHECK(CPU(50) == 20, "manual down: 20 %% at once");
+	st.manual_pct = 0;
+	CHECK(CPU(50) == 0, "manual 0: stop");
+	CHECK(CPU(96) == 100, "manual 0 but CPU 96 °C: emergency 100 %%");
+
+	reset(VX_MAX);
+	CHECK(CPU(40) == 100, "max: 100 %%");
+	st.mode = VX_QUIET;
+	for (i = 0; i < 100 && p != 0; i++)
+		p = CPU(50);
+	CHECK(p == 0, "max → silent at 50 °C: smoothly down to stop");
+	CHECK(i >= 40, "ramp-down from 100 %% took %d s (≥ 40 s)", i);
+}
+
+static void test_pwm(void)
+{
+	CHECK(vx_pct_to_pwm(60) == 153, "60 %% = PWM 153");
+	CHECK(vx_pct_to_pwm(40) == 102, "40 %% = PWM 102");
+	CHECK(vx_pct_to_pwm(15) == 38, "15 %% = PWM 38");
+	CHECK(vx_pct_to_pwm(10) == 26, "10 %% = PWM 26");
+	CHECK(vx_pct_to_pwm(0) == 0 && vx_pct_to_pwm(100) == 255, "0 and 100");
+	CHECK(vx_manual_pct_valid(0) && vx_manual_pct_valid(10) && !vx_manual_pct_valid(5) &&
+	      !vx_manual_pct_valid(101), "manual percent: 0 or 10..100");
+	CHECK(vx_mode_from_id("games") == VX_GAMES && vx_mode_from_id("x") < 0, "mode names");
+}
+
+static const char good_conf[] =
+	"# example\n"
+	"[general]\n"
+	"interval_ac_ms = 1000\n"
+	"interval_battery_ms = 2000\n"
+	"emergency_cpu_c = 93\n"
+	"\n"
+	"[quiet]\n"
+	"points = 58:15 70:25 80:40 88:70 90:100   # trailing comment\n"
+	"off_below_c = 58\n"
+	"min_pct = 12\n"
+	"; comment\n"
+	"[games]\n"
+	"points = 40:40; 60:60; 85:100\n";
+
+static void expect_bad(const char *text, const char *what, const char *needle)
+{
+	struct vx_config c, def;
+	char err[300] = "";
+	int r;
+
+	vx_config_defaults(&def);
+	memset(&c, 0x5a, sizeof(c));
+	r = vx_config_parse(text, &c, err, sizeof(err));
+	CHECK(r == VX_CONF_ERROR, "%s: an error was expected", what);
+	CHECK(!memcmp(&c, &def, sizeof(c)), "%s: on error, built-in curves", what);
+	CHECK(!needle || strstr(err, needle), "%s: message \"%s\" does not contain \"%s\"", what, err, needle);
+}
+
+static void test_config(void)
+{
+	struct vx_config c, def;
+	char err[300] = "", big[2000];
+	int i, n;
+
+	vx_config_defaults(&def);
+	CHECK(!vx_config_validate(&def, err, sizeof(err)), "built-in values are valid: %s", err);
+
+	CHECK(vx_config_parse(good_conf, &c, err, sizeof(err)) == VX_CONF_OK, "valid config: %s", err);
+	CHECK(c.emerg_cpu == 93 && c.emerg_gpu == 90, "emergency_cpu_c 93, GPU default");
+	CHECK(c.curve[VX_QUIET].n == 5 && c.curve[VX_QUIET].temp[0] == 58 && c.curve[VX_QUIET].off_below == 58 &&
+	      c.curve[VX_QUIET].min_pct == 12 && c.curve[VX_QUIET].min_run_s == 45, "section [quiet]");
+	CHECK(c.curve[VX_GAMES].n == 3 && c.curve[VX_GAMES].pct[1] == 60, "points separated by \";\"");
+	CHECK(!memcmp(&c.curve[VX_BALANCE], &def.curve[VX_BALANCE], sizeof(struct vx_curve)), "[balance] not set: built-in");
+	CHECK(vx_config_parse("", &c, err, sizeof(err)) == VX_CONF_OK, "empty config: built-in");
+
+	expect_bad("[quiet]\npoints = 60:15 60:30 90:100\n", "temperatures not increasing", "strictly increasing");
+	expect_bad("[quiet]\npoints = 60:30 70:20 90:100\n", "speed decreasing", "must not decrease");
+	expect_bad("[quiet]\npoints = 60:5 90:100\n", "5 %", "0 or 10..100");
+	expect_bad("[quiet]\npoints = 60:15 90:90\n", "no 100 % at the end", "the last point");
+	expect_bad("[quiet]\npoints = 60:15 96:100\n", "100 % above 95 °C", "the last point");
+	expect_bad("[quiet]\npoints = 20:15 90:100\n", "20 °C", "outside 30..100");
+	expect_bad("[quiet]\npoints = 60:15\n", "single point", "at least 2");
+	expect_bad("[quiet]\npoints = 60-15 90:100\n", "no colon", "temperature:percent");
+	expect_bad("[quiet]\npoints = 6x:15 90:100\n", "not a number", "not a number");
+	expect_bad("[quiet]\nhysteresis_c = 11\n", "hysteresis 11", "0..10");
+	expect_bad("[quiet]\nmin_pct = 25\n", "min_pct 25", "10..20");
+	expect_bad("[quiet]\nmin_run_s = -1\n", "min_run_s -1", "0..300");
+	expect_bad("[quiet]\noff_below_c = 65\n", "off_below above the first point", "off_below_c");
+	expect_bad("[general]\ninterval_ac_ms = 500\n", "tick 500 ms", "1000..5000");
+	expect_bad("[general]\ninterval_battery_ms = 1000\n", "battery tick 1 s", "2000..5000");
+	expect_bad("[general]\nemergency_cpu_c = 96\n", "emergency 96 °C", "80..95");
+	expect_bad("[general]\nemergency_gpu_c = 95\n", "GPU emergency 95", "75..90");
+	expect_bad("[general]\ndown_step_pct = 4x\n", "junk in number", "not an integer");
+	expect_bad("[general]\ndown_step_pct = 99999999999\n", "overflow", "not an integer");
+	expect_bad("[general]\nfoo = 1\n", "unknown key", "unknown key");
+	expect_bad("[turbo]\n", "unknown section", "unknown section");
+	expect_bad("[general]\nmode_ac = manual\n", "mode_ac manual", "must be quiet");
+	expect_bad("[general]\nmode_battery = turbo\n", "mode_battery turbo", "must be quiet");
+	expect_bad("[quiet]\nmin_pct = 12\nmin_pct = 13\n", "repeated key", "is repeated");
+	expect_bad("[quiet]\n[quiet]\n", "repeated section", "is repeated");
+	expect_bad("min_pct = 12\n", "key outside section", "outside any section");
+	expect_bad("[quiet\n", "broken header", "section header");
+	expect_bad("[quiet]\njunk\n", "line without =", "key = value");
+	expect_bad("\n\n[quiet]\n\nmin_pct = 99\n", "line number", "min_pct");
+	expect_bad("\n\n[quiet]\n\njunk\n", "line number with blanks", "line 5");
+
+	n = snprintf(big, sizeof(big), "[quiet]\npoints =");
+	for (i = 0; i < 17; i++)
+		n += snprintf(big + n, sizeof(big) - (size_t)n, " %d:%d", 30 + i * 3, i == 16 ? 100 : 15);
+	snprintf(big + n, sizeof(big) - (size_t)n, "\n");
+	expect_bad(big, "17 points", "more than 16");
+
+	memset(big, 'x', 600);
+	memcpy(big, "[quiet]\n# ", 10);
+	big[600] = '\0';
+	expect_bad(big, "long line", "too long");
+
+	CHECK(vx_config_load("/no/such/file", &c, err, sizeof(err)) == VX_CONF_MISSING, "no file: built-in");
+	CHECK(!memcmp(&c, &def, sizeof(c)), "no file: built-in values");
+}
+
+/* Power-source switch: the new mode's speed is reached smoothly (+2 × down_pct per 2 s), emergency still at once. */
+static void test_power_switch(void)
+{
+	struct vx_config c;
+	char err[300];
+	int p, i;
+
+	reset(VX_QUIET);
+	CHECK(CPU(55) == 0, "silent at 55 °C: stop");
+	st.mode = VX_GAMES;		/* plugged in: Gaming, ramped */
+	st.ramp_up = true;
+	p = CPU(55);
+	CHECK(p == 15, "ramp starts at the minimum 15 %%, got %d", p);
+	p = CPU(55);
+	CHECK(p == 19, "+4 %% per 1 s, got %d", p);
+	for (i = 0; i < 20; i++)
+		p = CPU(55);
+	CHECK(p == 55 && !st.ramp_up, "ramp ends at the Gaming target 55 %%, got %d", p);
+
+	reset(VX_QUIET);
+	CPU(55);
+	st.mode = VX_GAMES;
+	st.ramp_up = true;
+	CHECK(CPU(55) == 15, "ramp started");
+	CHECK(CPU(96) == 100, "emergency during the ramp: 100 %% at once");
+
+	st.mode = VX_QUIET;		/* unplugged: Silent, smoothly down */
+	st.ramp_up = true;
+	p = step(55, -1, false, false, 2000);
+	CHECK(p == 96 && !st.ramp_up, "battery: −4 %% per 2 s and the ramp flag cleared, got %d", p);
+
+	reset(VX_QUIET);
+	CPU(55);
+	st.mode = VX_GAMES;		/* chosen by the user: no ramp */
+	CHECK(CPU(55) == 55, "user switch to Gaming: 55 %% at once");
+
+	vx_config_defaults(&c);
+	CHECK(c.mode_ac == VX_GAMES && c.mode_bat == VX_QUIET, "defaults: AC Gaming, battery Silent");
+	CHECK(vx_config_parse("[general]\nmode_ac = balance\nmode_battery = games\n", &c, err, sizeof(err)) == VX_CONF_OK &&
+	      c.mode_ac == VX_BALANCE && c.mode_bat == VX_GAMES, "mode_ac / mode_battery parsed: %s", err);
+	CHECK(vx_config_load("vortexd.conf", &c, err, sizeof(err)) == VX_CONF_OK, "example vortexd.conf is valid: %s", err);
+	vx_config_defaults(&cfg);
+	CHECK(!memcmp(&c, &cfg, sizeof(c)), "example vortexd.conf equals the built-in values");
+}
+
+int main(void)
+{
+	test_curve();
+	test_quiet_start_stop();
+	test_quiet_no_flapping();
+	test_smoothing();
+	test_emergency_and_gpu();
+	test_sensor_fail();
+	test_manual_max_switch();
+	test_pwm();
+	test_config();
+	test_power_switch();
+	printf("%s: %d checks, %d failed\n", failures ? "FAIL" : "OK", checks, failures);
+	return failures ? 1 : 0;
+}

@@ -1,0 +1,26 @@
+# kernel build artefacts
+*.o
+*.ko
+*.ko.*
+*.mod
+*.mod.c
+*.mod.o
+.*.cmd
+.*.d
+.module-common.o
+.tmp_versions/
+Module.symvers
+modules.order
+Module.markers
+*.symvers
+*.order
+# editors / misc
+*~
+*.swp
+.vscode/
+.idea/
+# daemon build output
+daemon/vortexd
+daemon/vortex
+daemon/test_logic
+daemon/*-asan
