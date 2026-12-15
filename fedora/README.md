@@ -1,0 +1,45 @@
+# Fedora 44 on the N6506MV
+
+Use the usual **Power Mode** submenu. GNOME asks `tuned-ppd` for a profile. TuneD applies Intel P-state preferences. Vortex listens for the same `ActiveProfile` over D-Bus and selects the cooling curve. The app and extension only talk to Vortex for fan changes. No extra power daemon is needed.
+
+| Selection | TuneD on AC | TuneD on battery | Intel preference on AC / battery | Turbo requested |
+|---|---|---|---|---|
+| Power Saver | powersave | powersave | power / power | off |
+| Balanced | balanced | balanced-battery | balance_performance / balance_power | on |
+| Performance | throughput-performance | throughput-performance | performance / performance | on |
+
+The Performance override uses the dynamic Intel P-state governor named `powersave` with performance preference and an 8–100% range. It preserves a 1 MiB read-ahead setting and disables the server profile’s VM and sysctl overrides. These are choices for this Intel HWP machine. Inspect the files before adopting them elsewhere. CPU boost remains subject to firmware, electrical and thermal limits.
+
+## Why profiles could jump back
+
+A local `include` line used an absolute file path. The TuneD loader expects a profile name. That broke Performance activation. Here each local profile includes the distribution’s profile of the same name, so the packaged settings can still be updated. The optional ACPI profile monitor could also treat an intermediate firmware setting during a switch as a competing selection. The supplied `ppd.conf` turns off that monitor. Application holds can still change the effective profile. Inspect the current holds with the following command.
+
+```sh
+busctl --system get-property org.freedesktop.UPower.PowerProfiles /org/freedesktop/UPower/PowerProfiles org.freedesktop.UPower.PowerProfiles ActiveProfileHolds
+```
+
+## Why a profile switch could wake the RTX
+
+The .313 firmware’s `FANL` method sends `Notify(NPCF, 0xC0)` even if the requested mode only changes cooling. The machine maps `NPCF` to `NVDA0820`. NVIDIA 615.78.08 [receives that event](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/615.78.08/kernel-open/nvidia/nv-acpi.c#L147-L154) and [takes and releases a GPU power reference](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/615.78.08/src/nvidia/arch/nvalloc/unix/src/osapi.c#L6181-L6206). A transient resume during an old Power Saver to Balanced switch was observed even with Vortex stopped. The driver path explains that observation, though no kernel call trace was captured.
+
+The profiles disable TuneD’s `[acpi]` plugin. CPU and fan settings still change. ASUS firmware power limits stay at the existing platform preset, which can differ from GNOME. Hotkeys, AC events, other software or firmware can still change it. Leaving the old TuneD profile can restore its previous preset once. Avoid competing ASUS profile writers if GNOME owns the selection. Keep firmware thermal protection enabled.
+
+The two fan motors are independent of [NVIDIA runtime power management](https://download.nvidia.com/XFree86/Linux-x86_64/615.78.08/README/dynamicpowermanagement.html). On the tested machine, this read-only check shows current status and cumulative active milliseconds, without opening the graphics device.
+
+```sh
+cat /sys/bus/pci/devices/0000:01:00.0/power/{runtime_status,runtime_active_time}
+```
+
+## Files and activation
+
+| Source | Destination |
+|---|---|
+| `fedora/n6506mv.conf` | `/etc/vortex/vortexd.conf` |
+| `fedora/tuned/ppd.conf` | `/etc/tuned/ppd.conf` |
+| `fedora/tuned/profiles/<name>/tuned.conf` | `/etc/tuned/profiles/<name>/tuned.conf` |
+
+These files are optional. Back up existing files first and record which ones did not exist. Install only the selected files as root-owned, mode 0644. Keep the vendor files under `/usr/lib/tuned` intact. Review any existing custom profiles or additional services that write the same controls.
+
+Reload a changed fan curve with `sudo systemctl reload vortexd`. Check `journalctl -b -u vortexd -n 20` for parser errors. A rejected file falls back to built-in settings. A change to the TuneD mapping takes effect at the next boot or after restarting `tuned-ppd`. A changed TuneD profile takes effect when next applied. To undo, restore your previous files, removing only those you added, then reapply the original settings.
+
+After a kernel upgrade, use `dkms status -m vortex_ec` and `modinfo -k KERNEL_RELEASE vortex_ec` for the intended boot target. Confirm the target release actually has the module. If the driver fails to load, avoid heavy work, retain a known working boot entry and check the build or signing error. After login, `vortex status` should show temperatures and both RPMs. The [GNOME installation](../README.md#desktop-integration) is per user and separate from the boot service.

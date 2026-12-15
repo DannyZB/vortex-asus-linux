@@ -1,8 +1,30 @@
-# Hardware notes: ASUS Vivobook Pro 15 OLED N6506MJ (BIOS N6506MJ.313, EC 18.239)
+# ASUS Vivobook Pro 15 OLED N6506MJ and N6506MV
 
-How the fans and the embedded controller (EC) of this laptop work, as far as Vortex needs it. Only behaviour and a few
-addresses are described; no vendor code, firmware or ACPI tables are included. Addresses are valid only for this
-model and firmware.
+This document covers only the matching .313 BIOS builds with EC 18.239. Upstream observations below are from the MJ unless marked otherwise. No vendor firmware or ACPI tables are included.
+
+## N6506MV validation
+
+The two model-specific .313 archives differ. The embedded 128 KiB PEGA_EC payload starting at file offset `0x52f` and the checksum-valid 529,409-byte DSDT were byte-identical.
+
+| Artifact | SHA-256 |
+|---|---|
+| N6506MVAS313.zip | `7f8c3cb7797e1c6d2d7c30c4deb38df129fccbfe9e529a1dc310512bddff27e4` |
+| N6506MJAS313.zip | `56589461855342eeaae57d403232539cf3211771c71ef541fa464aaf99701a11` |
+| Shared EC payload | `d65117f8ec0dc7ae3525e8dcdcdbc6d83623758005e30200a7f5c5d2de6bf431` |
+| Shared DSDT | `3f16e1f35a03c154cb3364e0ed56a320b7cfc00cfbf551115069b7aafe327dd9` |
+
+This is evidence for the EC interface on those two releases only. The full firmware images are model-specific. The module checks exact DMI pairs, EC firmware, protocol version, fan count and the validity of manual flags before enabling control. The optional MJ-only battery workaround is rejected on MV.
+
+On one N6506MV with AC connected, a two-minute full-duty run during ordinary work produced the following 15-second averages. Fan speeds use the upstream tachometer conversion.
+
+| Window | CPU | SSD composite | CPU fan | GPU fan |
+|---|---:|---:|---:|---:|
+| Before boost | 62.1°C | 66.5°C | 2,586 RPM | 3,510 RPM |
+| Last 15 seconds | 51.9°C | 55.2°C | 6,716 RPM | 8,639 RPM |
+
+Disk traffic also fell. The 11.3°C difference is an observation under varying load. No controlled cooling-rate claim follows from it. Both manual flags were read back as one during control and zero after the independent heartbeat watchdog expired. A separate live GNOME boost and cancel test left the RTX runtime active-time counter unchanged.
+
+On the MV, stock fan steps tracked the board’s `SENE` reading over a short observation with two step transitions. The firmware does not document how it combines sensors. A hot NVMe composite reading did not reliably bring up either fan. No specific Fedora kernel regression has been established. See [the Fedora notes](../fedora/README.md) for the separate effect of firmware profile changes on GPU power.
 
 ## What Linux offers out of the box
 
@@ -37,7 +59,7 @@ So reading fan speed and setting it needs a driver that talks to the EC directly
 
 ## Fan commands ("HealthyTable")
 
-Every command is preceded by a version query `0xBB [50]` (reply must be neither 0 nor 0xFF; here it is 0x12).
+Each fan command requires a version query `0xBB [50]` with the measured reply `0x12`.
 
 | Action | Command | Data | Reply |
 |---|---|---|---|
@@ -60,7 +82,7 @@ EC RAM 0x03E8 (CPU fan) and 0x03EA (GPU fan), 16 bit, are mirrored into physical
 The constant was fitted from 10 pairs against the vendor's RPM reading (spread 0.07 %). The window updates about once
 per second.
 
-## Measured behaviour (on AC, CPU 47–57 °C)
+## Measured N6506MJ behaviour (on AC, CPU 47–57 °C)
 
 PWM = round(percent × 255 / 100). Steady-state RPM:
 
@@ -89,12 +111,12 @@ PWM = round(percent × 255 / 100). Steady-state RPM:
 
 The ACPI/DPTF sensor `SE10` ("TGPU") reads EC field `TH0R` (EC RAM 0x03E0) through the normal ACPI EC driver. It
 tracks the GPU temperature reported by the NVIDIA driver within 1 °C, and reading it never wakes the RTX. Vortex uses
-it only on AC power and only while `/sys/bus/pci/devices/0000:01:00.0/power/runtime_status` is `active`.
+it on either power source only while `/sys/bus/pci/devices/0000:01:00.0/power/runtime_status` is `active`.
 
 ## Sleep
 
 Before suspend/hibernate the module returns both fans to EC auto (PM notifier, before user space is frozen); manual
-mode cannot be enabled while suspending. Tested with s2idle on battery.
+mode cannot be enabled while suspending. Upstream tested s2idle on the MJ. The MV still needs physical sleep and resume testing.
 
 ## Things to avoid on this firmware
 
@@ -102,7 +124,7 @@ mode cannot be enabled while suspending. Tested with s2idle on battery.
 - The vendor WMI diagnostics interface takes a physical buffer address; do not call it from Linux.
 - Do not drive the ACPI `Fan` cooling devices.
 
-## Battery power clamp (separate EC bug)
+## N6506MJ battery power clamp
 
 After some cold starts on battery the EC sends all CPU power limits 8× too low (~400 MHz / ~8 W) because a PECI read
 of the CPU power units timed out. Root cause, signature and workaround:

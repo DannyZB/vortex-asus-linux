@@ -1,66 +1,57 @@
-# Design
+# How Vortex decides fan speed
 
-## Components
+The `vortex_ec` module owns the EC ports. Its hwmon attributes provide the two tachometers and PWM outputs. A single service, `vortexd`, reads local sensors and writes both fans. `vortex`, GNOME and Plasma use the service’s system D-Bus interface. Only the service stores the last requested manual percentage.
 
-| Part | Language | Role |
+## Profile selection
+
+With `follow_power_profile = 1`, the service reads `ActiveProfile` from `org.freedesktop.UPower.PowerProfiles` asynchronously at start, resume and desktop ownership or property changes. A changed profile schedules an immediate tick. Vortex never sets the desktop profile.
+
+| Desktop | Curve | Additional SSD demand |
+|---|---|---:|
+| power-saver | quiet | 0 points |
+| balanced | balance | 5 points |
+| performance | games | 10 points |
+
+Without a valid desktop profile, `mode_ac` and `mode_battery` apply. They default to games on AC and quiet on battery. Manual mode on a machine with an NVMe sensor adds a minimum to the active power curve. Boost requests full speed for 120 seconds. Selecting `auto` clears any override. The next profile or power source change clears it too. Sleep cancels a timed boost.
+
+## Cooling demand
+
+The supplied [N6506MV configuration](../fedora/n6506mv.conf) uses the following rising thresholds. Each entry pairs degrees Celsius with commanded fan percentage. Values between points are linearly interpolated. The first percentage applies below the first point.
+
+| Sensor or curve | Points | Hysteresis |
 |---|---|---|
-| `vortex_ec` | C, kernel module | Talks to the EC: fan RPM (hwmon `fanN_input`), manual PWM (`pwmN`, `pwmN_enable`), heartbeat (`keepalive`), failsafes; optional battery-clamp workaround |
-| `vortexd` | C11 + libsystemd | Policy: modes and curves, temperatures, smoothing, emergency; D-Bus service `org.vortex.Fan1` |
-| `vortex` | C11 + libsystemd | Command line client |
-| `org.vortex.fan` | QML (Plasma 6) | Panel icon + glass card: RPM, temperatures, mode switch, manual slider, graph |
-| `org.vortex.temps` | QML (Plasma 6) | Panel text "CPU 46 °C  GPU 40 °C" from `vortexd` (no polling, no `nvidia-smi`) |
+| SSD minimum | 45→25%, 50→35%, 55→45%, 60→60%, 65→72%, 70→85%, 75→100% | 2°C |
+| Silent | 45→25%, 55→32%, 65→44%, 75→62%, 82→80%, 88→100% | 3°C |
+| Balanced | 40→30%, 55→42%, 65→54%, 75→72%, 82→90%, 86→100% | 3°C |
+| Gaming | 40→40%, 55→55%, 68→72%, 78→90%, 85→100% | 3°C |
 
-Only the kernel module touches hardware. The service writes only the module's sysfs files and its own state; the
-widgets only talk D-Bus.
+Use the hottest local PCIe NVMe **Composite** value. The drive can expose other sensors with different offsets and meanings. The SSD contribution is independent of the CPU curve. Apply the profile increment and cap it at 100%. The sensor is rediscovered on every tick. A missing expected controller is an error, including on MV at initial startup.
 
-## Modes
+The CPU curve uses the hotter of the CPU package and the EC GPU thermometer when the GPU is already active. The latter also applies on battery. Both fans take the larger demand. Their RPMs differ at the same percentage.
 
-Five modes: **Silent** (`quiet`) · **Balanced** (`balance`) · **Gaming** (`games`) · **Max** (`max`) · **Manual** (`manual`).
-There is no "Auto" mode in the UI; handing the fans back to the EC is an internal safety mechanism.
+The default tick is one second on AC and two on battery. Temperature rises apply immediately. A power-source transition can ramp the CPU/GPU component while below 70°C, without delaying the SSD minimum. Cooling demand decreases with hysteresis and a limit of four percentage points per two seconds. A fan may therefore run above the current minimum after a boost or when heat subsides.
 
-Built-in curves (temperature °C → percent, linear between points; editable in `/etc/vortex/vortexd.conf`):
+The [generic defaults](../daemon/vortexd.conf) have later CPU thresholds, including a stop below 60°C in Silent if there is no other demand. A rejected configuration falls back to the built-in curves. Check the service journal after a reload.
 
-| Mode | Points | Extra |
-|---|---|---|
-| Silent | 60:15 70:25 80:40 88:70 90:100 | off below 60 °C, hysteresis 5 °C, after a start run ≥ 45 s, minimum 15 % |
-| Balanced | 45:25 60:35 72:55 82:80 90:100 | hysteresis 5 °C |
-| Gaming | 40:40 55:55 68:72 78:90 85:100 | hysteresis 5 °C |
-| Max | 100 % | |
-| Manual | 0 or 10..100 % | |
+## Faults
 
-- Both fans get the same percent, from max(CPU, GPU). The GPU temperature counts only on AC and only while the dGPU is
-  already active; on battery only the CPU counts, and the dGPU is never woken.
-- Speed goes up immediately and down by at most 4 % per 2 s. After a power change it also rises smoothly (8 % per 2 s).
-- Emergency, in every mode: CPU ≥ 95 °C or GPU ≥ 90 °C (AC, dGPU active) → 100 % at once.
-- 3 failed temperature reads in a row → fans back to the EC.
-- Mode by power source: AC → Gaming, battery → Silent (`mode_ac`, `mode_battery`). A mode chosen by hand lasts until the
-  next power change; only the manual percent is remembered (`/var/lib/vortex/state`).
-- Tick: 1 s on AC, 2 s on battery.
+* The MV configuration requests 100% at CPU ≥90°C or active GPU ≥85°C. Built-in emergency limits are 95°C and 90°C. The SSD curve reaches 100% by 75°C. These are cooling choices, independent of the drive’s own throttling settings.
+* With a usable CPU sensor, missing NVMe or active GPU temperature requests 100%. A speed below 400 RPM or lost feedback on either fan for five seconds at a previous request of at least 20% also requests full cooling.
+* A transient CPU read failure holds the last speed, allowing a higher SSD minimum. No initial CPU reading or three consecutive failed reads cause a request for firmware control. The kernel also makes its own CPU and heartbeat checks.
+* Failed writes attempt to release both fans. An error while releasing can leave their state unknown. Check [recovery](recovery.md). The service has a systemd watchdog, restarts on failure and runs with restricted devices, file writes, capabilities and system calls.
 
-Why Silent exists: the stock EC keeps the CPU fan off until ~92 °C and then starts it abruptly. Silent starts it earlier
-and softer, and avoids frequent start/stop cycles (hysteresis, minimum run time) because the EC's start "kick" is audible.
+## D-Bus
 
-## D-Bus API (system bus)
+Name and interface `org.vortex.Fan1`, path `/org/vortex/Fan1`. Root owns the name. Anyone may read properties. Methods require root or an active local user authorized by `org.vortex.fan.control`. Each client refreshes the live gauges while its window or menu is visible.
 
-Name `org.vortex.Fan1`, object `/org/vortex/Fan1`, interface `org.vortex.Fan1`.
+| Properties | D-Bus type |
+|---|---|
+| Mode, ModeName, ModeAC, ModeBattery, PowerProfile, Control | s |
+| OnAC, Override, GpuActive | b |
+| ManualPercent, BoostSeconds | u |
+| CpuTemp, GpuTemp, NvmeTemp | d |
+| Percent, NvmeFloor, CpuRpm, GpuRpm | i |
 
-- Properties (readable by anyone): `Mode` s, `ModeName` s, `ModeAC` s, `ModeBattery` s, `ManualPercent` u, `OnAC` b,
-  `Control` s (`curve` / `manual` / `max` / `emergency` / `hold` / `ec-auto` / `paused`), `Percent` i (-1 = EC auto),
-  `CpuTemp` d, `GpuTemp` d (-1 = not used: on battery or dGPU asleep), `GpuActive` b, `CpuRpm` i, `GpuRpm` i.
-- `PropertiesChanged` for `Mode`, `ManualPercent`, `OnAC`, `Control`, and for `CpuTemp`/`GpuTemp` when the whole degree
-  changes. The card reads the rest with `GetAll` while it is open (1 s on AC, 2 s on battery).
-- Methods `SetMode(s)`, `SetManualPercent(u)`: root, or a user of the active local session (polkit action
-  `org.vortex.fan.control`: `allow_active=yes`, `allow_inactive=no`, `allow_any=no`, no password prompt).
-- Only root may own the name; `Properties.Set` is denied.
+Unavailable readings use −1. `Control` can be `curve`, `nvme`, `manual`, `max`, `boost`, `emergency`, `hold`, `rpm-fail`, `gpu-fail`, `nvme-fail`, `write-fail`, `ec-auto` or `paused`. Property signals cover mode, source, profile, manual percentage, control and whole-degree CPU/GPU changes. Read `GetAll` for a single snapshot including RPMs, SSD minimum and time remaining.
 
-## Service sandbox
-
-`ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `PrivateNetwork`, `NoNewPrivileges`,
-`ProtectKernelTunables` with `ReadWritePaths=/sys/devices/platform/vortex_ec` only, empty capability set, seccomp
-`@system-service` without `@privileged @resources`, `AF_UNIX` only, `MemoryMax=32M`, `TasksMax=4`, `Type=notify` with
-`WatchdogSec=10`, `Restart=on-failure`.
-
-## Look
-
-Dark glass (black ~60 %, blur), 1 px border white ~20 %, radius 20, SF Pro Text / SF Pro Display, white text, neutral
-grey accent `#C8C8C8`. Colour only for warnings: orange = hot, red = emergency. No animations while idle; no Electron.
+`SetMode(s)` accepts `auto`, `boost`, `quiet`, `balance`, `games`, `max` or `manual`. `SetManualPercent(u)` accepts zero or 10–100. With a working SSD sensor these values cannot reduce automatic cooling. The GNOME slider starts at 25%. On hardware without an expected SSD sensor, a manual setting of zero can stop fans until an emergency. The MV treats an absent drive as a fault.

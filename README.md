@@ -1,156 +1,122 @@
-# Vortex — fan control for the ASUS Vivobook Pro 15 OLED (N6506MJ) on Linux
+# Vortex for ASUS Vivobook Pro 15 OLED on Linux
 
-Vortex gives Linux what this laptop is missing: fan speed readings, quiet and gaming fan curves, manual fan speed, and
-CPU/GPU temperatures in the KDE Plasma panel without waking the NVIDIA GPU. It is the Linux successor of my Windows
-tool, which was built on top of [AsusFanControl](https://github.com/Karmel0x/AsusFanControl) by Karmel0x. No code from
-either Windows project is included here.
+This fork adds **N6506MV.313**, NVMe-aware cooling, GNOME Power Mode support, and a two-minute fan boost to [Timur Mirzoev’s Vortex](https://github.com/TimurMirzoev/vortex-asus-linux). Both fans respond to the SSD even when the CPU is cool and the NVIDIA GPU is asleep.
 
-<p>
-<img src="widget/preview/card-balance.png" width="360" alt="Vortex card in Balanced mode">
-<img src="widget/preview/card-manual-battery.png" width="360" alt="Vortex card in Manual mode on battery">
-</p>
+> **Hardware-specific driver.** Vortex writes to the embedded controller (EC). It accepts only the exact combinations below and checks the fan protocol before control. Read [recovery](docs/recovery.md) before installing. Back up important data. Stop heavy work if temperatures keep climbing or a fan stops.
 
-> **Writes to the embedded controller.** Vortex switches the EC's fans into manual mode and back. It is made for, and
-> tested on, **one** laptop: N6506MJ with BIOS **N6506MJ.313** and EC firmware **18.239**. The kernel module refuses to
-> load on anything else. No warranty — read [Safety](#safety) and [docs/recovery.md](docs/recovery.md) first.
+| Board | BIOS | EC | Evidence |
+|---|---|---|---|
+| N6506MV | N6506MV.313 | 18.239 | Both fans, full speed, watchdog and GNOME tested on Fedora 44 |
+| N6506MJ | N6506MJ.313 | 18.239 | Original upstream hardware. This fork has not been retested on MJ. |
 
-## Supported hardware
-
-| | |
-|---|---|
-| Model | ASUS Vivobook Pro 15 OLED N6506MJ (Core Ultra 7 155H, RTX 3050 Laptop) |
-| BIOS | N6506MJ.313 |
-| EC firmware | 18.239 (`cat /sys/class/dmi/id/ec_firmware_release`) |
-| Desktop | KDE Plasma 6 (for the widgets; the service and command line work without it) |
-
-Other models or firmware versions: not supported. The EC commands and addresses are firmware-specific. If you have a
-different BIOS version on this model and want to help, open an issue with `cat /sys/class/dmi/id/{board_name,bios_version,ec_firmware_release}`.
-
-## What is in here
-
-| Part | What it does |
-|---|---|
-| `kernel/vortex_ec` | Kernel module: fan RPM (hwmon), manual PWM, failsafes; optional battery-clamp fix (`auto_unclamp`) |
-| `daemon/vortexd`, `vortex` | Service with modes and curves, D-Bus API; command line client |
-| `widget/org.vortex.fan` | Plasma panel icon + card: RPM, temperatures, mode switch, manual slider, graph |
-| `widget/org.vortex.temps` | Plasma panel text with CPU/GPU temperature from the service |
-| `systemd/` | Optional: full reset if the battery-clamp fix fails |
-| `docs/` | [hardware.md](docs/hardware.md), [design.md](docs/design.md), [recovery.md](docs/recovery.md) |
-
-Modes: **Silent** · **Balanced** · **Gaming** · **Max** · **Manual**. By default Gaming on AC and Silent on battery.
-Curves and thresholds: [docs/design.md](docs/design.md), editable in `/etc/vortex/vortexd.conf`.
-
-## Safety
-
-**The fans always go back to the EC's own control** when something is wrong. The kernel module does this by itself
-(it does not rely on the service) when:
-- the service sends no heartbeat for **10 s** (crash, hang, stop);
-- the **CPU reaches 98 °C**, or the CPU temperature cannot be read;
-- an EC write or its verification fails;
-- the module is unloaded, before suspend/hibernate, and on reboot/power-off.
-
-The service runs the fans at **100 % at CPU ≥ 95 °C** (or GPU ≥ 90 °C on AC with the dGPU active), returns them to the
-EC after 3 failed temperature reads, and hands them back on stop. systemd restarts it on failure (watchdog 10 s).
-
-**What the module can write to the EC** (everything else is refused in code):
-
-| Interface | Command | Purpose |
-|---|---|---|
-| EC port 0x25C/0x25D | `0xDD [82 32 0..1]` | select fan |
-| | `0xDD [82 31 0/1]` | manual mode off/on |
-| | `0xDD [82 35 0..255]` | PWM duty |
-| | `0x81` EC RAM 0x0423 := 00/01, 0x91A2 := (value read) \| 0x80 | only with `auto_unclamp=1`, only on the exact clamp signature |
-
-Reads: `0xBB [50]`, `0xDD [02 30/31 00]`, EC RAM via `0x80`, and the EC memory window for RPM. Until manual mode is
-enabled, the only write is the fan select used to read each fan's mode (on load and when `ec_manual` is read). Details:
-[docs/hardware.md](docs/hardware.md).
-
-## Battery clamp fix and the n6506mj-ec-clamp module
-
-This laptop has a separate EC firmware bug: after some cold starts on battery the CPU is stuck at ~400 MHz / ~8 W
-([analysis and standalone fix](https://github.com/TimurMirzoev/n6506mj-ec-clamp)). `vortex_ec` contains the same
-workaround, off by default: module parameter `auto_unclamp=1`.
-
-Both modules use the same EC ports (0x25C-0x25D), so do not install both:
-- `n6506_unclamp` refuses to load while `vortex_ec` holds the ports.
-- If `n6506_unclamp` was loaded first, `vortex_ec` still loads but only reads fan RPM: no fan control and no
-  `auto_unclamp` (`unclamp_status` = `unavailable`; the optional stage-2 reboot does nothing in that state).
-
-What to choose:
-- **Using Vortex?** Do not install `n6506_unclamp`. Enable `auto_unclamp=1` in `vortex_ec` instead (see Install).
-- **Only want the clamp fix, no fan control?** Install [n6506mj-ec-clamp](https://github.com/TimurMirzoev/n6506mj-ec-clamp)
-  and not Vortex.
-
-## Install
-
-Requirements: kernel headers, `dkms`, `make`, a C compiler, libsystemd (`systemd-libs`), `kpackagetool6` for the widgets.
+Check your board first. Other firmware needs separate validation. Never cross-flash a different model or bypass the hardware checks.
 
 ```sh
-# 1. kernel module (DKMS rebuilds it on kernel updates)
-sudo cp -r kernel /usr/src/vortex_ec-0.3.1
-sudo dkms install vortex_ec/0.3.1
-echo vortex_ec | sudo tee /etc/modules-load.d/vortex_ec.conf
+cat /sys/class/dmi/id/{sys_vendor,board_name,bios_version,ec_firmware_release}
+```
+
+## Everyday controls
+
+| Action | Command |
+|---|---|
+| Show cooling demand, temperatures and both measured speeds | `vortex status` |
+| Follow the desktop again | `vortex mode auto` |
+| Run both fans at maximum for two minutes | `vortex mode boost` |
+| Request a 70% minimum on the MV | `vortex manual 70` |
+| Open Fan Control on GNOME | `gtk-launch io.github.dannyzb.Vortex` |
+| Return to firmware cooling and stop the service | `sudo systemctl stop vortexd` |
+| Resume Vortex cooling | `sudo systemctl start vortexd` |
+
+The **Power Mode** submenu selects Power Saver, Balanced or Performance. The main GNOME 50 tile toggles between Balanced and the last other selection. Use its arrow for an exact choice. The service listens to the desktop and never writes a power profile.
+
+| GNOME | Vortex | SSD minimum at 60°C | 65°C | 70°C | 75°C |
+|---|---|---:|---:|---:|---:|
+| Power Saver | Silent | 60% | 72% | 85% | 100% |
+| Balanced | Balanced | 65% | 77% | 90% | 100% |
+| Performance | Gaming | 70% | 82% | 95% | 100% |
+
+These are rising-temperature values from the supplied curve. CPU, active GPU or recent heat can keep the fans faster. The percentage is a **command**. Check both RPM readings to confirm movement. The GPU-side fan cools the chassis even when the NVIDIA chip sleeps.
+
+`auto` follows the desktop or, if unavailable, AC and battery defaults. Choose `quiet`, `balance`, `games`, `max` or `manual` to override. Power source or desktop profile changes and service restarts clear overrides. Boost also ends on sleep. Only the manual percentage is saved. On systems with no expected NVMe sensor, manual mode retains the upstream 0 or 10–100% fixed-speed behavior.
+
+## Install on Fedora
+
+Use one fan controller. Remove conflicting ownership of the EC ports before enabling Vortex. The separate MJ battery workaround is disabled by default and rejected on MV. Do not install the optional clamp or reboot helpers on MV.
+
+For a fresh install from this branch, check that the running kernel’s development files are available. Fedora’s [kernel-devel-matched](https://packages.fedoraproject.org/pkgs/kernel/kernel-devel-matched/) pairs future kernel and development packages. A Secure Boot system needs a trusted signing key for out-of-tree modules.
+
+```sh
+sudo dnf install dkms kernel-devel-matched "kernel-devel-$(uname -r)" gcc make systemd-devel pkgconf-pkg-config
+test -f "/usr/src/kernels/$(uname -r)/Makefile"
+sudo install -d /usr/src/vortex_ec-0.3.1.mv1
+sudo install -m 0644 kernel/{Kbuild,Makefile,dkms.conf,vortex_ec.c} /usr/src/vortex_ec-0.3.1.mv1/
+sudo dkms add vortex_ec/0.3.1.mv1
+sudo dkms install -j 1 vortex_ec/0.3.1.mv1
 sudo modprobe vortex_ec
-sudo cat /sys/devices/platform/vortex_ec/ec_manual        # expect: cpu=0 gpu=0
+sudo cat /sys/devices/platform/vortex_ec/ec_manual
+```
 
-# 2. service and command line
-cd daemon
-make && make test
-sudo make install
+Proceed only if both flags read `cpu=0 gpu=0` before starting the service. The MV config starts cooling earlier than the built-in CPU curves. The following fresh-install commands preserve an existing configuration.
+
+```sh
+echo vortex_ec | sudo tee /etc/modules-load.d/vortex_ec.conf
+make -C daemon -j1
+if [ "$(cat /sys/class/dmi/id/board_name)" = N6506MV ] && [ ! -e /etc/vortex/vortexd.conf ]; then
+    sudo install -Dm0644 fedora/n6506mv.conf /etc/vortex/vortexd.conf
+fi
+sudo make -C daemon install
 sudo systemctl daemon-reload
-sudo systemctl enable --now vortexd
+sudo systemctl enable --now vortexd.service
 vortex status
-cd ..
-
-# 3. Plasma widgets (as your user), then add them to a panel
-kpackagetool6 -t Plasma/Applet -i widget/org.vortex.fan
-kpackagetool6 -t Plasma/Applet -i widget/org.vortex.temps
 ```
 
-Optional, battery-clamp fix (see above):
+Verify that both speeds respond before relying on the service. Inspect `journalctl -b -u vortexd` and `journalctl -kb -g vortex_ec` on errors. If a D-Bus policy update has not been picked up, reload the system bus configuration using the distribution’s supported method.
+
+### Desktop integration
+
+* **GNOME 50** uses GJS, GTK 4 and libadwaita. Run `bash gnome/install` as the desktop user. Open **Fan Control** immediately. At next login, **Fan Boost** appears in Quick Settings if user extensions are enabled. The arrow shows temperatures, both fan speeds, a return to automatic mode and links to settings.
+* **Fedora with TuneD** can use the optional [MV profile overrides](fedora/README.md). They avoid firmware profile writes that can briefly wake the RTX. Keep existing TuneD customizations backed up.
+* **Plasma 6** can install the original cards with `kpackagetool6 -t Plasma/Applet -i widget/org.vortex.fan` and `kpackagetool6 -t Plasma/Applet -i widget/org.vortex.temps`.
+
+## Safety and upgrades
+
+The kernel requests firmware control after a missing heartbeat for 10 seconds, CPU temperature at or above 98°C, CPU sensor errors, EC failures, system sleep, shutdown or unload. It checks both mode flags and retries a failed release. An unresponsive controller can still prevent a handoff. See [recovery](docs/recovery.md).
+
+The MV configuration requests full speed at 90°C CPU, 85°C active GPU or 75°C SSD composite. Missing expected SSD readings, an unreadable active GPU or sustained lost fan feedback also trigger a full-speed request when the CPU sensor is usable. No SSD power or thermal-management settings are written. See [design](docs/design.md) for the decision order and [hardware](docs/hardware.md) for the measured results.
+
+[DKMS](https://github.com/dkms-project/dkms/blob/main/dkms.8.in) has `AUTOINSTALL="yes"`. The Fedora kernel-install hook attempts a rebuild, and `vortexd` starts after the boot-time DKMS service when present. Check each new kernel before depending on it. New kernel APIs, missing headers or signing problems can break a build. A BIOS or EC version change intentionally blocks loading. New GNOME major versions need separate extension compatibility testing.
 
 ```sh
-echo 'options vortex_ec auto_unclamp=1' | sudo tee /etc/modprobe.d/vortex-unclamp.conf
-# optional stage 2: full reset (reboot=pci) if the fix fails, at most once per 30 min
-sudo install -D -m 0755 systemd/clamp-b1.sh /usr/local/lib/vortex/clamp-b1.sh
-sudo install -m 0644 systemd/vortex-clamp-b1.service /etc/systemd/system/
-sudo systemctl enable vortex-clamp-b1.service
-# after the next boot:
-cat /sys/devices/platform/vortex_ec/unclamp_status         # not-needed | ok | failed | unavailable
+dkms status -m vortex_ec
+modinfo -k "$(uname -r)" -F version vortex_ec
+systemctl is-enabled vortexd.service
+systemctl is-active vortexd.service
+vortex status
 ```
 
-Usage: `vortex status`, `vortex mode quiet|balance|games|max|manual`, `vortex manual <0 or 10..100>`,
-logs: `journalctl -u vortexd`, `journalctl -k | grep vortex_ec`.
+## Remove
 
-Tip: KDE's system monitor keeps `nvidia-smi` running for its GPU sensor, which keeps the RTX awake. The
-`org.vortex.temps` widget gets temperatures from `vortexd` instead and never wakes the dGPU.
-
-## Uninstall
+Remove optional desktop integrations first. Use `bash gnome/install remove` for GNOME. For Plasma run `kpackagetool6 -t Plasma/Applet -r org.vortex.fan` and the equivalent for `org.vortex.temps`. Restore any TuneD files you changed from your own backup.
 
 ```sh
-kpackagetool6 -t Plasma/Applet -r org.vortex.fan
-kpackagetool6 -t Plasma/Applet -r org.vortex.temps
-sudo systemctl disable --now vortexd              # hands the fans back to the EC
-(cd daemon && sudo make uninstall)
-sudo systemctl disable vortex-clamp-b1.service 2>/dev/null
-sudo rm -f /etc/systemd/system/vortex-clamp-b1.service /usr/local/lib/vortex/clamp-b1.sh
-sudo rm -f /etc/modprobe.d/vortex-unclamp.conf /etc/modules-load.d/vortex_ec.conf
+sudo systemctl disable --now vortexd.service
+sudo cat /sys/devices/platform/vortex_ec/ec_manual
+```
+
+Check for `cpu=0 gpu=0` before continuing. If either flag stays set or the read fails, follow [recovery](docs/recovery.md).
+
+```sh
+sudo make -C daemon uninstall
 sudo systemctl daemon-reload
-sudo modprobe -r vortex_ec                        # also returns the fans to the EC
-sudo dkms remove vortex_ec/0.3.1 --all
-sudo rm -rf /usr/src/vortex_ec-0.3.1
+sudo rm -f /etc/modules-load.d/vortex_ec.conf
+sudo modprobe -r vortex_ec
+sudo dkms remove vortex_ec/0.3.1.mv1 --all
 ```
 
-`/etc/vortex` (config) and `/var/lib/vortex` (state) can be removed afterwards.
+This leaves the source directory, configuration and saved manual percentage in place.
 
-## How this was made
+## Credits and license
 
-The EC protocol was worked out from the vendor's Windows library and driver (their behaviour was analysed; nothing
-from them is included) and measured on the laptop; see [docs/hardware.md](docs/hardware.md). The work was done with the help of an AI assistant (Claude, by Anthropic). All
-tests ran on my own laptop, and every first write to the EC was approved by me individually.
+Timur Mirzoev developed the EC protocol support, the original daemon and the Plasma widgets for N6506MJ. The original Windows tool built on [AsusFanControl](https://github.com/Karmel0x/AsusFanControl) by Karmel0x. No vendor firmware or Windows code is distributed here.
 
-Not affiliated with or endorsed by ASUS.
-
-## License
-
-GPL-2.0-only (see [LICENSE](LICENSE)).
+Independent community project, unaffiliated with ASUS. [GPL-2.0-only](LICENSE).
