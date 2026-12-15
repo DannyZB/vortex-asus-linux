@@ -28,7 +28,7 @@ static void set_curve(struct vx_curve *c, const int (*pts)[2], int n, int off_be
  *   stopped below 60 °C; 60 → 15 % (CPU ~1100 RPM, reliable start); 70 → 25 %; 80 → 40 %; 88 → 70 %; 90 → 100 %.
  * Balanced = the "Quiet" preset of the author's earlier Windows tool, Gaming = its "Games" preset.
  */
-void vx_config_defaults(struct vx_config *c)
+void vx_config_defaults(enum vx_board board, struct vx_config *c)
 {
 	static const int quiet[][2] = { { 60, 15 }, { 70, 25 }, { 80, 40 }, { 88, 70 }, { 90, 100 } };
 	static const int balance[][2] = { { 45, 25 }, { 60, 35 }, { 72, 55 }, { 82, 80 }, { 90, 100 } };
@@ -40,7 +40,9 @@ void vx_config_defaults(struct vx_config *c)
 
 	memset(c, 0, sizeof(*c));
 	set_curve(&c->nvme, nvme, 7, 0, 2, 0, 20);
-	c->follow_power_profile = 1;
+	/* Preserve the original MJ fan-stop and AC/battery mode defaults on upgrade. */
+	c->nvme_enabled = board != VX_N6506MJ;
+	c->follow_power_profile = board != VX_N6506MJ;
 	set_curve(&c->curve[VX_QUIET], quiet, 5, 60, 5, 45, 15);
 	set_curve(&c->curve[VX_BALANCE], balance, 5, 0, 5, 0, 15);
 	set_curve(&c->curve[VX_GAMES], games, 5, 0, 5, 0, 15);

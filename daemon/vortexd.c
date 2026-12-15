@@ -142,7 +142,7 @@ static void state_save(struct daemon *d)
 static void config_load(struct daemon *d)
 {
 	char err[300] = "";
-	int r = vx_config_load(d->conf_path, &d->cfg, err, sizeof(err));
+	int r = vx_config_load(d->hw.board, d->conf_path, &d->cfg, err, sizeof(err));
 
 	if (r == VX_CONF_OK)
 		vlog(LOG_INFO, "config %s applied", d->conf_path);
@@ -265,7 +265,7 @@ static void tick(struct daemon *d)
 
 	in.on_ac = ac;
 	in.cpu_ok = hw_read_cpu(&d->hw, &in.cpu_mc);
-	in.nvme_status = hw_read_nvme(&d->hw, &in.nvme_mc);
+	in.nvme_status = d->cfg.nvme_enabled ? hw_read_nvme(&d->hw, &in.nvme_mc) : VX_NVME_ABSENT;
 	/* Check PCI runtime state only. The temperature comes from the EC. */
 	in.gpu_active = hw_gpu_active(&d->hw);
 	in.gpu_ok = in.gpu_active && hw_read_gpu(&d->hw, &in.gpu_mc);
@@ -637,14 +637,14 @@ int main(int argc, char **argv)
 	}
 	vx_state_init(&d.st);
 	d.shown_cpu = d.shown_gpu = -2;	/* force the first signal */
-	config_load(&d);
-	state_load(&d);
 	if (hw_discover(&d.hw)) {
 		vlog(LOG_ERR, "no vortex hwmon or CPU sensor (is the vortex_ec module loaded?)");
 		return 1;
 	}
 	vlog(LOG_INFO, "hwmon %s, CPU %s, GPU %s, RTX %s%s", d.hw.hwmon, d.hw.cpu_temp,
 	     *d.hw.gpu_temp ? d.hw.gpu_temp : "—", *d.hw.rtx ? d.hw.rtx : "—", d.hw.dry_run ? " (dry-run)" : "");
+	config_load(&d);
+	state_load(&d);
 	d.on_ac = hw_on_ac(&d.hw);
 	d.st.mode = power_mode(&d, d.on_ac);
 	d.pct = -1;

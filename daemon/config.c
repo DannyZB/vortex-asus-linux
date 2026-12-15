@@ -200,6 +200,8 @@ static int parse_into(char *text, struct vx_config *c, char *err, size_t errlen)
 			if (seen_sect & (1u << s))
 				return fail(err, errlen, lineno, "section [%s] is repeated", sect_names[s]);
 			seen_sect |= 1u << s;
+			if (s == S_NVME)
+				c->nvme_enabled = 1;
 			sect = s;
 			continue;
 		}
@@ -248,16 +250,16 @@ static int parse_into(char *text, struct vx_config *c, char *err, size_t errlen)
 	return 0;
 }
 
-int vx_config_parse(const char *text, struct vx_config *out, char *err, size_t errlen)
+int vx_config_parse(enum vx_board board, const char *text, struct vx_config *out, char *err, size_t errlen)
 {
 	struct vx_config c;
 	char *buf;
 	int ret;
 
-	vx_config_defaults(&c);
+	vx_config_defaults(board, &c);
 	buf = strdup(text);
 	if (!buf) {
-		vx_config_defaults(out);
+		vx_config_defaults(board, out);
 		return fail(err, errlen, 0, "out of memory");
 	}
 	ret = parse_into(buf, &c, err, errlen);
@@ -265,21 +267,21 @@ int vx_config_parse(const char *text, struct vx_config *out, char *err, size_t e
 	if (!ret)
 		ret = vx_config_validate(&c, err, errlen);
 	if (ret) {
-		vx_config_defaults(out);
+		vx_config_defaults(board, out);
 		return VX_CONF_ERROR;
 	}
 	*out = c;
 	return VX_CONF_OK;
 }
 
-int vx_config_load(const char *path, struct vx_config *out, char *err, size_t errlen)
+int vx_config_load(enum vx_board board, const char *path, struct vx_config *out, char *err, size_t errlen)
 {
 	char *buf;
 	ssize_t n;
 	size_t len = 0;
 	int fd, ret;
 
-	vx_config_defaults(out);
+	vx_config_defaults(board, out);
 	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) {
 		if (errno == ENOENT)
@@ -302,7 +304,7 @@ int vx_config_load(const char *path, struct vx_config *out, char *err, size_t er
 		return fail(err, errlen, 0, n < 0 ? "read error" : "file larger than 64 KiB or binary");
 	}
 	buf[len] = '\0';
-	ret = vx_config_parse(buf, out, err, errlen);
+	ret = vx_config_parse(board, buf, out, err, errlen);
 	free(buf);
 	return ret;
 }

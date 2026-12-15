@@ -12,6 +12,7 @@
 #define HW_PATH_MAX 256
 
 struct hw {
+	enum vx_board board;
 	char hwmon[HW_PATH_MAX];	/* vortex hwmon directory */
 	char cpu_temp[HW_PATH_MAX];	/* thermal_zone x86_pkg_temp/temp */
 	char gpu_temp[HW_PATH_MAX];	/* thermal_zone SE10 (TGPU, EC TH0R)/temp — does not wake the RTX */

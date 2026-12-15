@@ -12,10 +12,10 @@
 enum { VX_CONF_OK = 0, VX_CONF_MISSING = 1, VX_CONF_ERROR = -1 };
 
 /* Parse text. On error *out = built-in values, err = the reason (with line number). */
-int vx_config_parse(const char *text, struct vx_config *out, char *err, size_t errlen);
+int vx_config_parse(enum vx_board board, const char *text, struct vx_config *out, char *err, size_t errlen);
 
 /* Read a file. No file → VX_CONF_MISSING and built-in values. */
-int vx_config_load(const char *path, struct vx_config *out, char *err, size_t errlen);
+int vx_config_load(enum vx_board board, const char *path, struct vx_config *out, char *err, size_t errlen);
 
 /* Validate a complete configuration (including the built-in one). 0 = valid. */
 int vx_config_validate(const struct vx_config *c, char *err, size_t errlen);

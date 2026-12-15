@@ -23,7 +23,7 @@ static uint64_t now;
 
 static void reset(enum vx_mode m)
 {
-	vx_config_defaults(&cfg);
+	vx_config_defaults(VX_N6506MV, &cfg);
 	vx_state_init(&st);
 	st.mode = m;
 	now = 1000000;
@@ -51,7 +51,7 @@ static void test_curve(void)
 {
 	struct vx_curve *q, *b;
 
-	vx_config_defaults(&cfg);
+	vx_config_defaults(VX_N6506MV, &cfg);
 	q = &cfg.curve[VX_QUIET];
 	b = &cfg.curve[VX_BALANCE];
 	CHECK(vx_curve_eval(q, 59999) == 0, "silent below 60: stop");
@@ -314,9 +314,9 @@ static void expect_bad(const char *text, const char *what, const char *needle)
 	char err[300] = "";
 	int r;
 
-	vx_config_defaults(&def);
+	vx_config_defaults(VX_N6506MV, &def);
 	memset(&c, 0x5a, sizeof(c));
-	r = vx_config_parse(text, &c, err, sizeof(err));
+	r = vx_config_parse(VX_N6506MV, text, &c, err, sizeof(err));
 	CHECK(r == VX_CONF_ERROR, "%s: an error was expected", what);
 	CHECK(!memcmp(&c, &def, sizeof(c)), "%s: on error, built-in curves", what);
 	CHECK(!needle || strstr(err, needle), "%s: message \"%s\" does not contain \"%s\"", what, err, needle);
@@ -328,16 +328,16 @@ static void test_config(void)
 	char err[300] = "", big[2000];
 	int i, n;
 
-	vx_config_defaults(&def);
+	vx_config_defaults(VX_N6506MV, &def);
 	CHECK(!vx_config_validate(&def, err, sizeof(err)), "built-in values are valid: %s", err);
 
-	CHECK(vx_config_parse(good_conf, &c, err, sizeof(err)) == VX_CONF_OK, "valid config: %s", err);
+	CHECK(vx_config_parse(VX_N6506MV, good_conf, &c, err, sizeof(err)) == VX_CONF_OK, "valid config: %s", err);
 	CHECK(c.emerg_cpu == 93 && c.emerg_gpu == 90, "emergency_cpu_c 93, GPU default");
 	CHECK(c.curve[VX_QUIET].n == 5 && c.curve[VX_QUIET].temp[0] == 58 && c.curve[VX_QUIET].off_below == 58 &&
 	      c.curve[VX_QUIET].min_pct == 12 && c.curve[VX_QUIET].min_run_s == 45, "section [quiet]");
 	CHECK(c.curve[VX_GAMES].n == 3 && c.curve[VX_GAMES].pct[1] == 60, "points separated by \";\"");
 	CHECK(!memcmp(&c.curve[VX_BALANCE], &def.curve[VX_BALANCE], sizeof(struct vx_curve)), "[balance] not set: built-in");
-	CHECK(vx_config_parse("", &c, err, sizeof(err)) == VX_CONF_OK, "empty config: built-in");
+	CHECK(vx_config_parse(VX_N6506MV, "", &c, err, sizeof(err)) == VX_CONF_OK, "empty config: built-in");
 
 	expect_bad("[quiet]\npoints = 60:15 60:30 90:100\n", "temperatures not increasing", "strictly increasing");
 	expect_bad("[quiet]\npoints = 60:30 70:20 90:100\n", "speed decreasing", "must not decrease");
@@ -359,7 +359,7 @@ static void test_config(void)
 	expect_bad("[general]\ndown_step_pct = 4x\n", "junk in number", "not an integer");
 	expect_bad("[general]\ndown_step_pct = 99999999999\n", "overflow", "not an integer");
 	expect_bad("[general]\nfoo = 1\n", "unknown key", "unknown key");
-	CHECK(!vx_config_parse("[nvme]\npoints = 40:30 65:80 72:100\nhysteresis_c = 3\n[general]\nfollow_power_profile = 0\n",
+	CHECK(!vx_config_parse(VX_N6506MV, "[nvme]\npoints = 40:30 65:80 72:100\nhysteresis_c = 3\n[general]\nfollow_power_profile = 0\n",
 			       &c, err, sizeof(err)) && c.nvme.hysteresis == 3 && c.nvme.pct[1] == 80 &&
 	      !c.follow_power_profile, "custom SSD floor and desktop opt-out");
 	expect_bad("[nvme]\npoints = 45:25 76:100\n", "too late", "by 75");
@@ -388,7 +388,7 @@ static void test_config(void)
 	big[600] = '\0';
 	expect_bad(big, "long line", "too long");
 
-	CHECK(vx_config_load("/no/such/file", &c, err, sizeof(err)) == VX_CONF_MISSING, "no file: built-in");
+	CHECK(vx_config_load(VX_N6506MV, "/no/such/file", &c, err, sizeof(err)) == VX_CONF_MISSING, "no file: built-in");
 	CHECK(!memcmp(&c, &def, sizeof(c)), "no file: built-in values");
 }
 
@@ -428,17 +428,40 @@ static void test_power_switch(void)
 	st.mode = VX_GAMES;		/* chosen by the user: no ramp */
 	CHECK(CPU(55) == 55, "user switch to Gaming: 55 %% at once");
 
-	vx_config_defaults(&c);
+	vx_config_defaults(VX_N6506MV, &c);
 	CHECK(c.mode_ac == VX_GAMES && c.mode_bat == VX_QUIET, "defaults: AC Gaming, battery Silent");
-	CHECK(vx_config_parse("[general]\nmode_ac = balance\nmode_battery = games\n", &c, err, sizeof(err)) == VX_CONF_OK &&
+	CHECK(vx_config_parse(VX_N6506MV, "[general]\nmode_ac = balance\nmode_battery = games\n", &c, err, sizeof(err)) == VX_CONF_OK &&
 	      c.mode_ac == VX_BALANCE && c.mode_bat == VX_GAMES, "mode_ac / mode_battery parsed: %s", err);
-	CHECK(vx_config_load("vortexd.conf", &c, err, sizeof(err)) == VX_CONF_OK, "example vortexd.conf is valid: %s", err);
-	vx_config_defaults(&cfg);
+	CHECK(vx_config_load(VX_N6506MV, "vortexd.conf", &c, err, sizeof(err)) == VX_CONF_OK, "example vortexd.conf is valid: %s", err);
+	vx_config_defaults(VX_N6506MV, &cfg);
 	CHECK(!memcmp(&c, &cfg, sizeof(c)), "example vortexd.conf equals the built-in values");
+}
+
+static void test_board_defaults(void)
+{
+	struct vx_config c;
+	char err[300];
+
+	CHECK(!vx_config_load(VX_N6506MJ, "vortexd.conf", &c, err, sizeof(err)), "MJ sample parses");
+	CHECK(!c.nvme_enabled && !c.follow_power_profile, "MJ keeps manual stop and AC/battery switching");
+	CHECK(c.mode_ac == VX_GAMES && c.mode_bat == VX_QUIET, "MJ legacy power source modes");
+	CHECK(!vx_config_parse(VX_N6506MJ, good_conf, &c, err, sizeof(err)) &&
+	      !c.nvme_enabled && !c.follow_power_profile, "MJ old config stays opt-in");
+	CHECK(!vx_config_parse(VX_N6506MJ, "[general]\nfollow_power_profile = 1\n", &c, err, sizeof(err)) &&
+	      !c.nvme_enabled && c.follow_power_profile, "MJ may opt into profile changes alone");
+	CHECK(!vx_config_parse(VX_N6506MJ, "[nvme]\n", &c, err, sizeof(err)) &&
+	      c.nvme_enabled && !c.follow_power_profile, "MJ may opt into SSD cooling alone");
+	CHECK(!vx_config_parse(VX_N6506MV, good_conf, &c, err, sizeof(err)) &&
+	      c.nvme_enabled && c.follow_power_profile, "MV always starts with NVMe cooling");
+	CHECK(vx_config_parse(VX_N6506MV, "[nvme]\nbad=yes\n", &c, err, sizeof(err)) == VX_CONF_ERROR &&
+	      c.nvme_enabled && c.follow_power_profile, "MV parse errors retain SSD protection");
+	vx_config_defaults(VX_BOARD_UNKNOWN, &c);
+	CHECK(c.nvme_enabled, "missing DMI cannot disable SSD protection");
 }
 
 int main(void)
 {
+	test_board_defaults();
 	test_curve();
 	test_quiet_start_stop();
 	test_quiet_no_flapping();

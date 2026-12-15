@@ -117,9 +117,15 @@ int hw_discover(struct hw *h)
 	int ret = 0;
 
 	h->hwmon[0] = h->cpu_temp[0] = h->gpu_temp[0] = h->ac[0] = '\0';
-	/* MV has an internal PCIe SSD. Treat a missing sensor as a fault even at boot. */
-	if (!h->nvme_expected &&
-	    (read_str("/sys/class/dmi/id/board_name", dir, sizeof(dir)) || !strcmp(dir, "N6506MV")))
+	/* Only an identified MJ may use the original policy without an SSD minimum. */
+	h->board = VX_BOARD_UNKNOWN;
+	if (!read_str("/sys/class/dmi/id/board_name", dir, sizeof(dir))) {
+		if (!strcmp(dir, "N6506MJ"))
+			h->board = VX_N6506MJ;
+		else if (!strcmp(dir, "N6506MV"))
+			h->board = VX_N6506MV;
+	}
+	if (!h->nvme_expected && h->board != VX_N6506MJ)
 		h->nvme_expected = 1;
 	if (find_entry("/sys/class/hwmon", "hwmon", "name", "vortex", dir, sizeof(dir)) &&
 	    realpath(dir, real) && strlen(real) < sizeof(h->hwmon))

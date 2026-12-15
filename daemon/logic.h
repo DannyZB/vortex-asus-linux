@@ -25,9 +25,12 @@ struct vx_curve {
 	int min_pct;			/* nonzero speed is never below this, % (10..20) */
 };
 
+enum vx_board { VX_BOARD_UNKNOWN, VX_N6506MJ, VX_N6506MV };
+
 struct vx_config {
 	struct vx_curve curve[VX_CURVES];
 	struct vx_curve nvme;		/* minimum duty for the hottest PCIe NVMe composite */
+	int nvme_enabled;		/* always enabled on MV, explicit [nvme] on MJ */
 	int follow_power_profile;	/* read desktop ActiveProfile when available */
 	int interval_ac_ms;		/* tick on AC */
 	int interval_bat_ms;		/* tick on battery */
@@ -87,7 +90,7 @@ struct vx_state {
 	int temp_mc;			/* temperature the output was computed from */
 };
 
-void vx_config_defaults(struct vx_config *c);
+void vx_config_defaults(enum vx_board board, struct vx_config *c);
 void vx_state_init(struct vx_state *s);
 
 /* Curve: linear between points; below the first point its %, above the last its %; below off_below 0. */
