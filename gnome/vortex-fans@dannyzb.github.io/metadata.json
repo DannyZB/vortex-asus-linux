@@ -1,0 +1,10 @@
+{
+    "uuid": "vortex-fans@dannyzb.github.io",
+    "name": "Vortex Fans",
+    "description": "Monitor your Vivobook fans and boost cooling for two minutes. Follows the desktop Power Mode through vortexd.",
+    "url": "https://github.com/DannyZB/vortex-asus-linux/tree/n6506mv-ssd",
+    "version": 1,
+    "shell-version": [
+        "50"
+    ]
+}

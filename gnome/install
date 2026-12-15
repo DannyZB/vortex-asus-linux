@@ -1,0 +1,78 @@
+#!/usr/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Per-user desktop integration. No root privileges or background service.
+set -euo pipefail
+umask 022
+export PATH=/usr/bin:/usr/sbin
+cd -- "$(dirname -- "$0")"
+uuid=vortex-fans@dannyzb.github.io
+data=${XDG_DATA_HOME:-"$HOME/.local/share"}
+dir="$data/gnome-shell/extensions/$uuid"
+desktop="$data/applications/io.github.dannyzb.Vortex.desktop"
+files=(extension.js client.js app.js metadata.json vortex-fan-symbolic.svg)
+action=${1:-install}
+[[ $EUID != 0 && $# -le 1 && ( $action == install || $action == remove ) ]] ||
+    { echo 'Run as your desktop user with bash gnome/install [install|remove]' >&2; exit 2; }
+[[ $data == /* && $data != *[$'\r\n\x60$"\\%']* && ! -L $dir && ! -L $desktop ]] ||
+    { echo 'Use a regular local XDG data directory.' >&2; exit 1; }
+
+set_tile() {
+    # A newly installed extension first appears in GNOME Shell at next login.
+    # Preserve all unrelated extensions and the global on/off switch.
+    gjs -c '
+        const {Gio} = imports.gi;
+        const [uuid, action] = ARGV;
+        const settings = new Gio.Settings({schema_id: "org.gnome.shell"});
+        const key = "enabled-extensions";
+        const enabled = settings.get_strv(key);
+        if (action === "install" && settings.get_strv("disabled-extensions").includes(uuid)) {
+            print("Fan Boost was disabled in Extensions. Re-enable it there if desired.");
+        } else if (enabled.includes(uuid) !== (action === "install")) {
+            const next = action === "install" ? [...enabled, uuid] : enabled.filter(x => x !== uuid);
+            if (!settings.set_strv(key, next))
+                throw Error("GNOME Shell extension preferences are locked");
+            Gio.Settings.sync();
+        }
+    ' "$uuid" "$action"
+}
+
+if [[ $action == remove ]]; then
+    set_tile
+    for f in "${files[@]}"; do
+        rm -f -- "$dir/$f"
+    done
+    rm -f -- "$desktop"
+    if [[ -d $dir ]]; then rmdir --ignore-fail-on-non-empty -- "$dir"; fi
+    echo 'Removed the desktop controls. The Vortex service is unchanged.'
+    exit
+fi
+
+GDK_DISABLE=gl,vulkan gjs -c 'imports.gi.versions.Gtk="4.0"; imports.gi.versions.Adw="1";
+    const {Gtk,Adw,GioUnix} = imports.gi;'
+mkdir -p -- "$dir" "$(dirname "$desktop")"
+for f in "${files[@]}"; do
+    install -m 0644 "$uuid/$f" "$dir/$f"
+done
+# Software rendering avoids probing a sleeping discrete GPU for this small window.
+cat > "$desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Fan Control
+Comment=Monitor fan speeds and SSD temperature or boost cooling
+Exec=/usr/bin/env GSK_RENDERER=cairo GDK_DISABLE=gl,vulkan /usr/bin/gjs -m "$dir/app.js"
+Icon=$dir/vortex-fan-symbolic.svg
+Terminal=false
+StartupNotify=true
+Categories=GNOME;GTK;System;Monitor;
+Keywords=ASUS;Vortex;cooling;temperature;NVMe;
+EOF
+if command -v desktop-file-validate >/dev/null; then
+    desktop-file-validate "$desktop"
+fi
+echo 'Open Fan Control from the applications overview.'
+if [[ $(gnome-shell --version 2>/dev/null) == *" 50."* ]]; then
+    set_tile
+    echo 'GNOME Shell loads the Fan Boost shortcut at next login if extensions are enabled.'
+else
+    echo 'Quick Settings integration requires GNOME Shell 50.'
+fi
