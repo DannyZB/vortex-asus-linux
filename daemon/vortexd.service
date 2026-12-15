@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Vortex fan service.
 [Unit]
-Description=Vortex fan control for ASUS N6506MJ
-Documentation=https://github.com/TimurMirzoev/vortex-asus-linux
+Description=Vortex fan control for ASUS N6506MJ and N6506MV
+Documentation=https://github.com/DannyZB/vortex-asus-linux/tree/n6506mv-ssd
 After=systemd-modules-load.service dbus.service polkit.service
 Wants=dbus.service
 

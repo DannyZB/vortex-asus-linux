@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * vortexd — Vortex fan service (ASUS Vivobook Pro 15 N6506MJ).
+ * vortexd — Vortex fan service (ASUS Vivobook Pro 15 N6506MJ and N6506MV).
  *
  * Every 1 s on AC / 2 s on battery: temperatures → logic (logic.c) → PWM for both fans via the vortex_ec hwmon.
  * Every pwm write is a heartbeat for the module watchdog (no heartbeat for 10 s → the module hands the fans back to the EC).
@@ -33,10 +33,15 @@
 #define CONF_PATH	"/etc/vortex/vortexd.conf"
 #define STATE_PATH	"/var/lib/vortex/state"
 #define HW_ERROR_LIMIT	5
+#define PPD_IFACE	"org.freedesktop.UPower.PowerProfiles"
+#define PPD_PATH	"/org/freedesktop/UPower/PowerProfiles"
 
 struct daemon {
 	sd_event *ev;
 	sd_bus *bus;
+	sd_bus_slot *profile_query;
+	char profile[16];
+	bool override;
 	sd_event_source *timer;
 	struct hw hw;
 	struct vx_config cfg;
@@ -53,7 +58,8 @@ struct daemon {
 	int hw_errors;
 
 	bool cpu_ok, gpu_ok, gpu_active;
-	int cpu_mc, gpu_mc;
+	int cpu_mc, gpu_mc, nvme_mc;
+	enum vx_nvme_status nvme_status;
 	int rpm_cpu, rpm_gpu;
 	int shown_cpu, shown_gpu;	/* whole °C last signalled for the panel (-1 = none) */
 };
@@ -155,6 +161,8 @@ static const char *control_id(struct daemon *d)
 {
 	if (d->paused)
 		return "paused";
+	if (d->hw_errors)
+		return "write-fail";
 	if (d->pct < 0)
 		return "ec-auto";
 	return vx_reason_id(d->reason);
@@ -165,7 +173,54 @@ static const char *control_id(struct daemon *d)
 /* Mode for a power source (config: mode_ac / mode_battery; default Gaming / Silent). */
 static enum vx_mode power_mode(const struct daemon *d, bool ac)
 {
+	int mode = vx_profile_mode(d->profile);
+
+	if (d->cfg.follow_power_profile && mode >= 0)
+		return (enum vx_mode)mode;
 	return (enum vx_mode)(ac ? d->cfg.mode_ac : d->cfg.mode_bat);
+}
+
+/* A round trip to the desktop must never block the fan heartbeat. */
+static int on_profile(sd_bus_message *m, void *ud, sd_bus_error *error)
+{
+	struct daemon *d = ud;
+	const char *value = NULL;
+
+	(void)error;
+	d->profile_query = sd_bus_slot_unref(d->profile_query);
+	if (!d->cfg.follow_power_profile || sd_bus_message_is_method_error(m, NULL) ||
+	    sd_bus_message_read(m, "v", "s", &value) <= 0 || !value || vx_profile_mode(value) < 0)
+		value = "";
+	if (strcmp(value, d->profile)) {
+		snprintf(d->profile, sizeof(d->profile), "%s", value);
+		d->override = false;
+		d->st.mode = power_mode(d, d->on_ac);
+		d->st.ramp_up = false;
+		vlog(LOG_INFO, "desktop profile %s, fan mode %s", *value ? value : "unavailable", vx_mode_id(d->st.mode));
+		emit(d, "Mode");
+		emit(d, "PowerProfile");
+	}
+	return 0;
+}
+
+static int refresh_profile(sd_bus_message *m, void *ud, sd_bus_error *error)
+{
+	struct daemon *d = ud;
+	int r;
+
+	(void)m; (void)error;
+	d->profile_query = sd_bus_slot_unref(d->profile_query);
+	if (!d->cfg.follow_power_profile) {
+		if (*d->profile)
+			on_profile(NULL, d, NULL);
+		return 0;
+	}
+	r = sd_bus_call_method_async(d->bus, &d->profile_query, PPD_IFACE, PPD_PATH,
+				     "org.freedesktop.DBus.Properties", "Get", on_profile, d,
+				     "ss", PPD_IFACE, "ActiveProfile");
+	if (r < 0)
+		vlog(LOG_WARN, "cannot query desktop profile: %s", strerror(-r));
+	return 0;
 }
 
 static void tick(struct daemon *d)
@@ -184,6 +239,7 @@ static void tick(struct daemon *d)
 		/* Power source changed (also detected here after resume, if it changed during sleep):
 		 * switch to that source's mode; any user choice ends here. Rise smoothly as well. */
 		d->on_ac = ac;
+		d->override = false;
 		d->st.mode = power_mode(d, ac);
 		d->st.ramp_up = true;
 		vlog(LOG_INFO, "power: %s → mode \"%s\"", ac ? "on AC" : "on battery", vx_mode_name(d->st.mode));
@@ -193,12 +249,15 @@ static void tick(struct daemon *d)
 
 	in.on_ac = ac;
 	in.cpu_ok = hw_read_cpu(&d->hw, &in.cpu_mc);
+	in.nvme_status = hw_read_nvme(&d->hw, &in.nvme_mc);
 	/* GPU: only on AC and only if the RTX is already active (runtime_status); read from the EC (SE10), the card is not touched */
 	in.gpu_active = ac && hw_gpu_active(&d->hw);
 	in.gpu_ok = in.gpu_active && hw_read_gpu(&d->hw, &in.gpu_mc);
 	in.now_ms = now_ms();
 
 	pct = vx_step(&d->st, &d->cfg, &in);
+	d->nvme_status = in.nvme_status;
+	d->nvme_mc = in.nvme_mc;
 	d->cpu_ok = in.cpu_ok;
 	d->cpu_mc = in.cpu_mc;
 	d->gpu_active = in.gpu_active;
@@ -209,29 +268,30 @@ static void tick(struct daemon *d)
 	if (pct == VX_OUT_AUTO) {
 		if (!d->released) {
 			ret = hw_release(&d->hw);
-			vlog(LOG_ERR, "CPU temperature unreadable %d times in a row; fans handed back to the EC (ret %d)",
-			     d->st.fails, ret);
-			d->released = true;
+			vlog(LOG_ERR, "CPU sensor unavailable, requesting EC control (ret %d)", ret);
+			d->released = !ret;
+			d->hw_errors = ret ? 1 : 0;
 		}
 		d->pct = -1;
 	} else {
 		ret = hw_set_pwm(&d->hw, vx_pct_to_pwm(pct));
-		if (ret == -EBUSY) {
-			vlog(LOG_DBG, "module busy (sleep), skipping tick");
-		} else if (ret) {
+		if (ret) {
+			/* A partial write or a kernel temperature veto is not a successful setting. */
+			d->pct = -1;
+			d->released = !hw_release(&d->hw);
 			d->hw_errors++;
 			vlog(LOG_WARN, "PWM write: %s (%d/%d)", strerror(-ret), d->hw_errors, HW_ERROR_LIMIT);
 			if (ret == -ENOENT || ret == -ENODEV)
 				hw_discover(&d->hw);
-			if (d->hw_errors >= HW_ERROR_LIMIT) {
+			if (ret != -EBUSY && d->hw_errors >= HW_ERROR_LIMIT) {
 				vlog(LOG_ERR, "vortex_ec module not responding; exiting (systemd will restart the service)");
 				sd_event_exit(d->ev, EXIT_FAILURE);
 			}
 		} else {
 			d->hw_errors = 0;
 			d->released = false;
+			d->pct = pct;
 		}
-		d->pct = pct;
 	}
 
 	/* Panel temperatures: signal CpuTemp / GpuTemp only when the whole-degree value changes. */
@@ -255,7 +315,9 @@ static void tick(struct daemon *d)
 		d->rpm_gpu = -1;
 
 	if (d->reason != old_reason || strcmp(old_control, control_id(d))) {
-		if (d->reason == VX_R_EMERGENCY)
+		if (d->reason == VX_R_NVME_FAIL)
+			vlog(LOG_ERR, "NVMe composite unavailable, requesting full cooling");
+		else if (d->reason == VX_R_EMERGENCY && d->pct == 100)
 			vlog(LOG_WARN, "EMERGENCY 100 %%: CPU %d °C, GPU %d °C", in.cpu_mc / 1000,
 			     d->st.gpu_used ? in.gpu_mc / 1000 : -1);
 		else
@@ -323,7 +385,7 @@ static void set_mode(struct daemon *d, enum vx_mode m)
 	d->st.mode = m;
 	d->st.ramp_up = false;	/* a user choice takes effect at once */
 	state_save(d);
-	vlog(LOG_INFO, "user: mode \"%s\" (%s; held until the next power change or reboot)", vx_mode_name(m),
+	vlog(LOG_INFO, "user: mode \"%s\" (%s; held until the next power or profile change or reboot)", vx_mode_name(m),
 	     d->on_ac ? "on AC" : "on battery");
 	emit(d, "Mode");
 	tick(d);
@@ -338,13 +400,14 @@ static int m_set_mode(sd_bus_message *m, void *ud, sd_bus_error *error)
 	r = sd_bus_message_read(m, "s", &id);
 	if (r < 0)
 		return r;
-	mode = vx_mode_from_id(id);
+	mode = !strcmp(id, "auto") ? (int)power_mode(d, d->on_ac) : vx_mode_from_id(id);
 	if (mode < 0)
 		return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS,
-					 "no mode \"%s\" (quiet, balance, games, max, manual)", id);
+					 "no mode \"%s\" (auto, quiet, balance, games, max, manual)", id);
 	r = check_auth(d, m, error);
 	if (r < 0)
 		return r;
+	d->override = strcmp(id, "auto") != 0;
 	set_mode(d, mode);
 	return sd_bus_reply_method_return(m, NULL);
 }
@@ -364,6 +427,7 @@ static int m_set_manual(sd_bus_message *m, void *ud, sd_bus_error *error)
 	r = check_auth(d, m, error);
 	if (r < 0)
 		return r;
+	d->override = true;
 	d->st.manual_pct = (int)pct;
 	emit(d, "ManualPercent");
 	set_mode(d, VX_MANUAL);
@@ -386,6 +450,14 @@ static int p_get(sd_bus *bus, const char *path, const char *iface, const char *p
 		return sd_bus_message_append(reply, "s", vx_mode_id(power_mode(d, true)));
 	if (!strcmp(prop, "ModeBattery"))
 		return sd_bus_message_append(reply, "s", vx_mode_id(power_mode(d, false)));
+	if (!strcmp(prop, "PowerProfile"))
+		return sd_bus_message_append(reply, "s", d->profile);
+	if (!strcmp(prop, "Override"))
+		return sd_bus_message_append(reply, "b", d->override);
+	if (!strcmp(prop, "NvmeTemp"))
+		return sd_bus_message_append(reply, "d", d->nvme_status == VX_NVME_OK ? d->nvme_mc / 1000.0 : -1.0);
+	if (!strcmp(prop, "NvmeFloor"))
+		return sd_bus_message_append(reply, "i", d->st.nvme_pct);
 	if (!strcmp(prop, "ManualPercent"))
 		return sd_bus_message_append(reply, "u", (uint32_t)d->st.manual_pct);
 	if (!strcmp(prop, "OnAC"))
@@ -418,6 +490,10 @@ static const sd_bus_vtable vtable[] = {
 	PROP("ModeName", "s", NOSIG),
 	PROP("ModeAC", "s", NOSIG),
 	PROP("ModeBattery", "s", NOSIG),
+	PROP("PowerProfile", "s", SIG),
+	PROP("Override", "b", NOSIG),
+	PROP("NvmeTemp", "d", NOSIG),
+	PROP("NvmeFloor", "i", NOSIG),
 	PROP("ManualPercent", "u", SIG),
 	PROP("OnAC", "b", SIG),
 	PROP("Control", "s", SIG),
@@ -449,6 +525,8 @@ static int on_sleep(sd_bus_message *m, void *ud, sd_bus_error *error)
 	} else {
 		d->paused = false;
 		d->released = true;
+		hw_discover(&d->hw);
+		refresh_profile(NULL, d, NULL);
 		d->st.started = false;	/* first tick after sleep: no huge dt */
 		/* d->on_ac still holds the source from before sleep: tick() switches the mode only if it changed */
 		vlog(LOG_INFO, "resume: %s before sleep, %s now", d->on_ac ? "AC" : "battery",
@@ -474,6 +552,10 @@ static int on_hup(sd_event_source *s, const struct signalfd_siginfo *si, void *u
 	(void)s; (void)si;
 	config_load(d);
 	d->st.tref_valid = false;
+	d->st.nvme_ref_mc = 0;
+	if (!d->override)
+		d->st.mode = power_mode(d, d->on_ac);
+	refresh_profile(NULL, d, NULL);
 	return 0;
 }
 
@@ -544,6 +626,16 @@ int main(int argc, char **argv)
 				"org.freedesktop.login1.Manager", "PrepareForSleep", on_sleep, &d);
 	if (r < 0 && !d.user_bus)
 		goto fail;
+	r = sd_bus_match_signal(d.bus, NULL, PPD_IFACE, PPD_PATH, "org.freedesktop.DBus.Properties",
+				"PropertiesChanged", refresh_profile, &d);
+	if (r < 0)
+		goto fail;
+	r = sd_bus_add_match(d.bus, NULL, "type='signal',sender='org.freedesktop.DBus',"
+			     "interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" PPD_IFACE "'",
+			     refresh_profile, &d);
+	if (r < 0)
+		goto fail;
+	refresh_profile(NULL, &d, NULL);
 	r = sd_bus_request_name(d.bus, BUS_NAME, 0);
 	if (r < 0)
 		goto fail;
@@ -566,6 +658,7 @@ int main(int argc, char **argv)
 	sd_notify(0, "STOPPING=1");
 	r = hw_release(&d.hw);
 	vlog(LOG_INFO, "stopping: fans handed back to the EC (ret %d)", r);
+	sd_bus_slot_unref(d.profile_query);
 	sd_bus_flush_close_unref(d.bus);
 	sd_event_unref(d.ev);
 	return exit_code;
@@ -573,6 +666,7 @@ int main(int argc, char **argv)
 fail:
 	vlog(LOG_ERR, "startup: %s", strerror(-r));
 	hw_release(&d.hw);
+	sd_bus_slot_unref(d.profile_query);
 	sd_bus_flush_close_unref(d.bus);
 	sd_event_unref(d.ev);
 	return 1;

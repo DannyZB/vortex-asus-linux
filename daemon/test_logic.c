@@ -197,6 +197,68 @@ static void test_manual_max_switch(void)
 	CHECK(i >= 40, "ramp-down from 100 %% took %d s (≥ 40 s)", i);
 }
 
+static void test_nvme(void)
+{
+	struct vx_input in = { .cpu_ok = true, .cpu_mc = 48000, .nvme_status = VX_NVME_OK, .nvme_mc = 45000 };
+	int m, p;
+
+	for (m = VX_QUIET; m < VX_MODE_COUNT; m++) {
+		reset((enum vx_mode)m);
+		st.manual_pct = 0;
+		in.nvme_mc = 45000;
+		in.now_ms = now;
+		p = vx_step(&st, &cfg, &in);
+		CHECK(p >= 25 && st.nvme_pct == 25, "cold floor in mode %d", m);
+		st.ramp_up = true;
+		in.nvme_mc = 70000;
+		in.now_ms += 1000;
+		p = vx_step(&st, &cfg, &in);
+		CHECK(p >= 85 && st.nvme_pct == 85, "no delay after a power change in mode %d", m);
+		in.nvme_mc = 75000;
+		in.now_ms += 1000;
+		CHECK(vx_step(&st, &cfg, &in) == 100, "SSD at 75 °C in mode %d", m);
+	}
+
+	reset(VX_QUIET);
+	in.now_ms = now;
+	in.nvme_mc = 57500;
+	CHECK(vx_step(&st, &cfg, &in) == 53 && st.reason == VX_R_NVME, "SSD interpolation on battery");
+	in.nvme_mc = 56000;
+	in.now_ms += 2000;
+	CHECK(vx_step(&st, &cfg, &in) == 53, "SSD hysteresis");
+	in.nvme_mc = 45000;
+	in.now_ms += 2000;
+	CHECK(vx_step(&st, &cfg, &in) == 49, "slow down gradually");
+	in.on_ac = true;
+	in.gpu_active = in.gpu_ok = true;
+	in.gpu_mc = 90000;
+	in.now_ms += 1000;
+	CHECK(vx_step(&st, &cfg, &in) == 100 && st.reason == VX_R_EMERGENCY, "GPU can demand more cooling");
+	in.gpu_active = in.gpu_ok = false;
+	reset(VX_MANUAL);
+	st.manual_pct = 0;
+	in.cpu_mc = 88000;
+	CHECK(vx_step(&st, &cfg, &in) >= 70, "manual zero retains CPU cooling");
+	in.cpu_mc = 48000;
+	in.nvme_status = VX_NVME_FAULT;
+	in.now_ms += 1000;
+	CHECK(vx_step(&st, &cfg, &in) == 100 && st.reason == VX_R_NVME_FAIL, "sensor lost at runtime");
+	in.nvme_status = VX_NVME_OK;
+	in.now_ms += 1000;
+	CHECK(vx_step(&st, &cfg, &in) == 98, "gradual recovery after SSD returns");
+
+	reset(VX_BALANCE);
+	CHECK(vx_step(&st, &cfg, &in) < 50, "cold start");
+	in.cpu_ok = false;
+	in.nvme_mc = 75000;
+	in.now_ms += 1000;
+	CHECK(vx_step(&st, &cfg, &in) == 100, "SSD rise during transient CPU error");
+	vx_step(&st, &cfg, &in);
+	CHECK(vx_step(&st, &cfg, &in) == VX_OUT_AUTO, "CPU failure releases even with hot storage");
+	CHECK(vx_profile_mode("power-saver") == VX_QUIET && vx_profile_mode("balanced") == VX_BALANCE &&
+	      vx_profile_mode("performance") == VX_GAMES && vx_profile_mode("unknown") == -1, "desktop profile mapping");
+}
+
 static void test_pwm(void)
 {
 	CHECK(vx_pct_to_pwm(60) == 153, "60 %% = PWM 153");
@@ -275,6 +337,13 @@ static void test_config(void)
 	expect_bad("[general]\ndown_step_pct = 4x\n", "junk in number", "not an integer");
 	expect_bad("[general]\ndown_step_pct = 99999999999\n", "overflow", "not an integer");
 	expect_bad("[general]\nfoo = 1\n", "unknown key", "unknown key");
+	CHECK(!vx_config_parse("[nvme]\npoints = 40:30 65:80 72:100\nhysteresis_c = 3\n[general]\nfollow_power_profile = 0\n",
+			       &c, err, sizeof(err)) && c.nvme.hysteresis == 3 && c.nvme.pct[1] == 80 &&
+	      !c.follow_power_profile, "custom SSD floor and desktop opt-out");
+	expect_bad("[nvme]\npoints = 45:25 76:100\n", "too late", "by 75");
+	expect_bad("[nvme]\npoints = 45:0 75:100\n", "no minimum", "at least 20");
+	expect_bad("[nvme]\noff_below_c = 60\n", "no stop threshold", "unknown key");
+	expect_bad("[general]\nfollow_power_profile = 2\n", "nonboolean", "0 or 1");
 	expect_bad("[turbo]\n", "unknown section", "unknown section");
 	expect_bad("[general]\nmode_ac = manual\n", "mode_ac manual", "must be quiet");
 	expect_bad("[general]\nmode_battery = turbo\n", "mode_battery turbo", "must be quiet");
@@ -356,6 +425,7 @@ int main(void)
 	test_sensor_fail();
 	test_manual_max_switch();
 	test_pwm();
+	test_nvme();
 	test_config();
 	test_power_switch();
 	printf("%s: %d checks, %d failed\n", failures ? "FAIL" : "OK", checks, failures);

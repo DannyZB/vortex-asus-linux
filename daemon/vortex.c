@@ -16,7 +16,7 @@
 
 static const struct { const char *id, *name; } modes[] = {
 	{ "quiet", "Silent" }, { "balance", "Balanced" }, { "games", "Gaming" },
-	{ "max", "Max" }, { "manual", "Manual" },
+	{ "max", "Max" }, { "manual", "Manual" }, { "auto", "Follow desktop / power source" },
 };
 
 static const char *mode_name(const char *id)
@@ -32,10 +32,10 @@ static const char *mode_name(const char *id)
 static void usage(void)
 {
 	printf("vortex status              — mode, speed, temperatures, fan RPM\n"
-	       "vortex mode <mode>         — quiet (Silent), balance (Balanced), games (Gaming), max (Max), manual (Manual)\n"
-	       "vortex manual <percent>    — Manual mode: 0 (stop) or 10..100\n"
-	       "The mode follows the power source (mode_ac / mode_battery in /etc/vortex/vortexd.conf);\n"
-	       "a mode chosen by hand is kept until the next power change or reboot.\n");
+	       "vortex mode <mode>         — auto, quiet (Silent), balance (Balanced), games (Gaming), max (Max), manual (Manual)\n"
+	       "vortex manual <percent>    — Request 0 or 10..100. Thermal minimums still apply.\n"
+	       "vortex mode auto           — Follow the desktop profile or AC/battery defaults.\n"
+	       "Overrides last until the next power source or desktop profile change or reboot.\n");
 }
 
 static int get_s(sd_bus *bus, const char *prop, char **out)
@@ -58,7 +58,10 @@ static int get_basic(sd_bus *bus, const char *prop, char type, void *out)
 
 static const char *control_text(const char *c)
 {
-	if (!strcmp(c, "curve")) return "curve";
+	if (!strcmp(c, "curve")) return "CPU/GPU curve";
+	if (!strcmp(c, "nvme")) return "NVMe curve";
+	if (!strcmp(c, "nvme-fail")) return "NVMe unavailable, requesting full cooling";
+	if (!strcmp(c, "write-fail")) return "driver write failed, requesting EC control";
 	if (!strcmp(c, "manual")) return "manual";
 	if (!strcmp(c, "max")) return "max";
 	if (!strcmp(c, "emergency")) return "EMERGENCY (overheat)";
@@ -70,9 +73,10 @@ static const char *control_text(const char *c)
 
 static int status(sd_bus *bus)
 {
-	char *mode = NULL, *mac = NULL, *mbat = NULL, *ctl = NULL;
+	char *mode = NULL, *mac = NULL, *mbat = NULL, *ctl = NULL, *profile = NULL;
 	int on_ac = 0, gpu_active = 0, pct = -1, rpm_c = -1, rpm_g = -1, r;
-	double tc = -1, tg = -1;
+	double tc = -1, tg = -1, tn = -1;
+	int floor = -1, override = 0;
 	uint32_t manual = 0;
 
 	r = get_s(bus, "Mode", &mode);
@@ -81,6 +85,10 @@ static int status(sd_bus *bus)
 	get_s(bus, "ModeAC", &mac);
 	get_s(bus, "ModeBattery", &mbat);
 	get_s(bus, "Control", &ctl);
+	get_s(bus, "PowerProfile", &profile);
+	get_basic(bus, "Override", 'b', &override);
+	get_basic(bus, "NvmeTemp", 'd', &tn);
+	get_basic(bus, "NvmeFloor", 'i', &floor);
 	get_basic(bus, "OnAC", 'b', &on_ac);
 	get_basic(bus, "GpuActive", 'b', &gpu_active);
 	get_basic(bus, "Percent", 'i', &pct);
@@ -93,8 +101,11 @@ static int status(sd_bus *bus)
 	printf("Mode:        %s", mode_name(mode));
 	if (!strcmp(mode, "manual"))
 		printf(" (%u %%)", manual);
-	printf("   [%s]\n", on_ac ? "on AC" : "on battery");
-	printf("Power modes: AC — %s, battery — %s\n", mac ? mode_name(mac) : "?", mbat ? mode_name(mbat) : "?");
+	printf("   [%s%s]\n", on_ac ? "on AC" : "on battery", override ? ", override" : "");
+	if (profile && *profile)
+		printf("Desktop:     %s\n", profile);
+	else
+		printf("Power modes: AC — %s, battery — %s\n", mac ? mode_name(mac) : "?", mbat ? mode_name(mbat) : "?");
 	printf("Control:     %s", ctl ? control_text(ctl) : "?");
 	if (pct >= 0)
 		printf(", %d %%", pct);
@@ -109,7 +120,11 @@ static int status(sd_bus *bus)
 	else
 		printf("GPU:         not used (%s)", !on_ac ? "on battery" : gpu_active ? "read failed" : "RTX asleep");
 	printf(", fan %d RPM\n", rpm_g);
-	free(mode); free(mac); free(mbat); free(ctl);
+	if (tn >= 0)
+		printf("NVMe:        %.1f °C composite, minimum %d %% on both fans\n", tn, floor);
+	else if (floor > 0)
+		printf("NVMe:        sensor unavailable, minimum %d %%\n", floor);
+	free(mode); free(mac); free(mbat); free(ctl); free(profile);
 	return 0;
 }
 
@@ -145,14 +160,14 @@ int main(int argc, char **argv)
 	} else if (!strcmp(argv[i], "manual") && argc == i + 2) {
 		pct = strtol(argv[i + 1], &end, 10);
 		if (*end || end == argv[i + 1] || pct < 0 || pct > 100) {
-			fprintf(stderr, "percent: 0 (stop) or 10..100\n");
+			fprintf(stderr, "percent: 0 or 10..100\n");
 			sd_bus_unref(bus);
 			return 2;
 		}
 		r = sd_bus_call_method(bus, BUS_NAME, OBJ_PATH, IFACE, "SetManualPercent", &e, NULL, "u",
 				       (uint32_t)pct);
 		if (r >= 0)
-			printf("Mode: Manual, %ld %%\n", pct);
+			printf("Mode: Manual, %ld %% requested (thermal minimums apply)\n", pct);
 	} else {
 		usage();
 		sd_bus_unref(bus);

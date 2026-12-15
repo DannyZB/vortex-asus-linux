@@ -34,7 +34,13 @@ void vx_config_defaults(struct vx_config *c)
 	static const int balance[][2] = { { 45, 25 }, { 60, 35 }, { 72, 55 }, { 82, 80 }, { 90, 100 } };
 	static const int games[][2] = { { 40, 40 }, { 55, 55 }, { 68, 72 }, { 78, 90 }, { 85, 100 } };
 
+	static const int nvme[][2] = {
+		{ 45, 25 }, { 50, 35 }, { 55, 45 }, { 60, 60 }, { 65, 72 }, { 70, 85 }, { 75, 100 }
+	};
+
 	memset(c, 0, sizeof(*c));
+	set_curve(&c->nvme, nvme, 7, 0, 2, 0, 20);
+	c->follow_power_profile = 1;
 	set_curve(&c->curve[VX_QUIET], quiet, 5, 60, 5, 45, 15);
 	set_curve(&c->curve[VX_BALANCE], balance, 5, 0, 5, 0, 15);
 	set_curve(&c->curve[VX_GAMES], games, 5, 0, 5, 0, 15);
@@ -89,6 +95,24 @@ static void set_out(struct vx_state *s, int out_m, uint64_t now)
 	}
 }
 
+static int hysteresis(int prev, int mc, const struct vx_curve *cv)
+{
+	int limit = mc + cv->hysteresis * 1000;
+
+	return mc > prev ? mc : prev > limit ? limit : prev;
+}
+
+/* Separate sensor, separate hysteresis. Never ramp up slowly to the SSD minimum. */
+static int nvme_floor(struct vx_state *s, const struct vx_config *c, const struct vx_input *in)
+{
+	if (in->nvme_status == VX_NVME_FAULT)
+		return 100;
+	if (in->nvme_status == VX_NVME_ABSENT)
+		return 0;
+	s->nvme_ref_mc = hysteresis(s->nvme_ref_mc, in->nvme_mc, &c->nvme);
+	return vx_curve_eval(&c->nvme, s->nvme_ref_mc);
+}
+
 int vx_step(struct vx_state *s, const struct vx_config *c, const struct vx_input *in)
 {
 	const struct vx_curve *cv = NULL;
@@ -101,6 +125,7 @@ int vx_step(struct vx_state *s, const struct vx_config *c, const struct vx_input
 		dt = 5000;		/* after sleep / a delay: do not drop the speed in one step */
 	s->started = true;
 	s->last_ms = in->now_ms;
+	s->nvme_pct = nvme_floor(s, c, in);
 
 	/* --- CPU sensor --- */
 	if (in->cpu_ok) {
@@ -116,7 +141,11 @@ int vx_step(struct vx_state *s, const struct vx_config *c, const struct vx_input
 			set_out(s, 0, in->now_ms);
 			return VX_OUT_AUTO;
 		}
-		s->reason = VX_R_HOLD;	/* like Windows: hold the last % */
+		s->reason = VX_R_HOLD;
+		if (s->nvme_pct * 1000 > s->out_m) {
+			set_out(s, s->nvme_pct * 1000, in->now_ms);
+			s->reason = in->nvme_status == VX_NVME_FAULT ? VX_R_NVME_FAIL : VX_R_NVME;
+		}
 		return (s->out_m + 500) / 1000;
 	}
 
@@ -134,12 +163,21 @@ int vx_step(struct vx_state *s, const struct vx_config *c, const struct vx_input
 		return 100;
 	}
 
+	if (in->nvme_status == VX_NVME_FAULT) {
+		s->reason = VX_R_NVME_FAIL;
+		set_out(s, 100000, in->now_ms);
+		return 100;
+	}
+
 	switch (s->mode) {
 	case VX_MAX:
 		s->reason = VX_R_MAX;
 		set_out(s, 100000, in->now_ms);
 		return 100;
 	case VX_MANUAL:
+		/* With storage cooling enabled, manual is a minimum. Retain CPU/GPU protection. */
+		if (in->nvme_status == VX_NVME_OK)
+			break;
 		s->reason = VX_R_MANUAL;
 		set_out(s, s->manual_pct * 1000, in->now_ms);
 		return s->manual_pct;
@@ -148,11 +186,11 @@ int vx_step(struct vx_state *s, const struct vx_config *c, const struct vx_input
 	}
 
 	/* --- curve with hysteresis: follow rises at once, falls only after a drop of hysteresis °C --- */
-	cv = &c->curve[s->mode];
-	if (!s->tref_valid || s->tref_mode != s->mode || t > s->tref_mc)
+	cv = &c->curve[s->mode == VX_MANUAL ? VX_QUIET : s->mode];
+	if (!s->tref_valid || s->tref_mode != s->mode)
 		s->tref_mc = t;
-	else if (t < s->tref_mc - cv->hysteresis * 1000)
-		s->tref_mc = t + cv->hysteresis * 1000;
+	else
+		s->tref_mc = hysteresis(s->tref_mc, t, cv);
 	s->tref_valid = true;
 	s->tref_mode = s->mode;
 	s->reason = VX_R_CURVE;
@@ -163,6 +201,15 @@ int vx_step(struct vx_state *s, const struct vx_config *c, const struct vx_input
 	/* after a start from zero: at least min_run_s at the minimum speed */
 	if (target == 0 && s->running && in->now_ms - s->run_since_ms < (uint64_t)cv->min_run_s * 1000)
 		target = cv->min_pct;
+
+	if (s->mode == VX_MANUAL && s->manual_pct > target) {
+		target = s->manual_pct;
+		s->reason = VX_R_MANUAL;
+	}
+	if (s->nvme_pct > target) {
+		target = s->nvme_pct;
+		s->reason = VX_R_NVME;
+	}
 
 	/* --- smoothing: up at once (or ramped after a power switch), down no faster than down_pct per 2 s --- */
 	tgt_m = target * 1000;
@@ -189,6 +236,10 @@ int vx_step(struct vx_state *s, const struct vx_config *c, const struct vx_input
 			floor_m = cv->min_pct * 1000;
 			out = out - step > floor_m ? out - step : 0;
 		}
+	}
+	if (out < s->nvme_pct * 1000) {
+		out = s->nvme_pct * 1000;
+		s->reason = VX_R_NVME;
 	}
 	set_out(s, out, in->now_ms);
 	return (out + 500) / 1000;
@@ -223,6 +274,17 @@ int vx_mode_from_id(const char *id)
 	return -1;
 }
 
+int vx_profile_mode(const char *profile)
+{
+	if (!strcmp(profile, "power-saver"))
+		return VX_QUIET;
+	if (!strcmp(profile, "balanced"))
+		return VX_BALANCE;
+	if (!strcmp(profile, "performance"))
+		return VX_GAMES;
+	return -1;
+}
+
 const char *vx_reason_id(enum vx_reason r)
 {
 	switch (r) {
@@ -232,6 +294,8 @@ const char *vx_reason_id(enum vx_reason r)
 	case VX_R_EMERGENCY:	return "emergency";
 	case VX_R_HOLD:		return "hold";
 	case VX_R_SENSOR_FAIL:	return "sensor-fail";
+	case VX_R_NVME:		return "nvme";
+	case VX_R_NVME_FAIL:	return "nvme-fail";
 	default:		return "none";
 	}
 }

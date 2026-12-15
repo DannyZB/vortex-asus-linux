@@ -27,6 +27,8 @@ struct vx_curve {
 
 struct vx_config {
 	struct vx_curve curve[VX_CURVES];
+	struct vx_curve nvme;		/* minimum duty for the hottest PCIe NVMe composite */
+	int follow_power_profile;	/* read desktop ActiveProfile when available */
 	int interval_ac_ms;		/* tick on AC */
 	int interval_bat_ms;		/* tick on battery */
 	int emerg_cpu;			/* °C: CPU at or above → 100 % */
@@ -37,7 +39,11 @@ struct vx_config {
 	int mode_bat;			/* enum vx_mode chosen when running on battery */
 };
 
+enum vx_nvme_status { VX_NVME_ABSENT, VX_NVME_OK, VX_NVME_FAULT };
+
 struct vx_input {
+	enum vx_nvme_status nvme_status;
+	int nvme_mc;
 	bool cpu_ok;
 	int cpu_mc;			/* milli-°C */
 	bool gpu_ok;			/* GPU temperature was read (the caller reads it only if the RTX is active) */
@@ -47,7 +53,8 @@ struct vx_input {
 	uint64_t now_ms;		/* monotonic time */
 };
 
-enum vx_reason { VX_R_NONE, VX_R_CURVE, VX_R_MANUAL, VX_R_MAX, VX_R_EMERGENCY, VX_R_HOLD, VX_R_SENSOR_FAIL };
+enum vx_reason { VX_R_NONE, VX_R_CURVE, VX_R_MANUAL, VX_R_MAX, VX_R_EMERGENCY, VX_R_HOLD, VX_R_SENSOR_FAIL,
+		 VX_R_NVME, VX_R_NVME_FAIL };
 
 struct vx_state {
 	enum vx_mode mode;
@@ -62,6 +69,8 @@ struct vx_state {
 	bool running;
 	uint64_t run_since_ms;
 	bool tref_valid;
+	int nvme_ref_mc;
+	int nvme_pct;
 	int tref_mc;			/* temperature with hysteresis */
 	enum vx_mode tref_mode;
 	bool have_cpu;
@@ -90,6 +99,7 @@ const char *vx_mode_id(enum vx_mode m);		/* quiet, balance, games, max, manual *
 const char *vx_mode_name(enum vx_mode m);	/* \"Silent\", … */
 int vx_mode_from_id(const char *id);		/* -1 if there is no such mode */
 const char *vx_reason_id(enum vx_reason r);
+int vx_profile_mode(const char *profile);	/* desktop profile or -1 for AC/battery fallback */
 
 /* Manual percent: 0 (stop) or 10..100; below 10 % was never measured (test T4). */
 bool vx_manual_pct_valid(int pct);

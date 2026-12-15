@@ -7,6 +7,7 @@
 #define VORTEX_HW_H
 
 #include <stdbool.h>
+#include "logic.h"
 
 #define HW_PATH_MAX 256
 
@@ -16,6 +17,7 @@ struct hw {
 	char gpu_temp[HW_PATH_MAX];	/* thermal_zone SE10 (TGPU, EC TH0R)/temp — does not wake the RTX */
 	char ac[HW_PATH_MAX];		/* power_supply Mains/online */
 	char rtx[HW_PATH_MAX];		/* PCI NVIDIA VGA power/runtime_status */
+	unsigned int nvme_expected;	/* never silently lose a previously monitored drive */
 	bool dry_run;			/* write nothing (tests) */
 };
 
@@ -24,6 +26,7 @@ int hw_discover(struct hw *h);
 
 bool hw_read_cpu(struct hw *h, int *mc);
 bool hw_read_gpu(struct hw *h, int *mc);
+enum vx_nvme_status hw_read_nvme(struct hw *h, int *mc);
 bool hw_on_ac(struct hw *h);		/* true on read error (AC: GPU is used, faster tick) */
 bool hw_gpu_active(struct hw *h);	/* reads runtime_status only — does not wake the RTX */
 bool hw_read_rpm(struct hw *h, int ch, int *rpm);	/* ch: 1 = CPU, 2 = GPU */

@@ -129,6 +129,12 @@ int vx_config_validate(const struct vx_config *c, char *err, size_t errlen)
 		return fail(err, errlen, 0, "[general]: emergency_gpu_c = %d must be 75..90", c->emerg_gpu);
 	if (c->down_pct < 1 || c->down_pct > 20)
 		return fail(err, errlen, 0, "[general]: down_step_pct = %d must be 1..20", c->down_pct);
+	if (c->follow_power_profile != 0 && c->follow_power_profile != 1)
+		return fail(err, errlen, 0, "[general]: follow_power_profile must be 0 or 1");
+	if (check_curve(&c->nvme, "nvme", err, errlen))
+		return VX_CONF_ERROR;
+	if (c->nvme.pct[0] < 20 || c->nvme.temp[c->nvme.n - 1] > 75)
+		return fail(err, errlen, 0, "[nvme]: require at least 20 %% and full cooling by 75 °C");
 	if (c->fail_limit != 3)
 		return fail(err, errlen, 0, "fail_limit must be 3");
 	if (c->mode_ac < VX_QUIET || c->mode_ac > VX_MAX)
@@ -141,11 +147,11 @@ int vx_config_validate(const struct vx_config *c, char *err, size_t errlen)
 	return 0;
 }
 
-enum sect { S_NONE = -1, S_GENERAL = 0, S_QUIET, S_BALANCE, S_GAMES, S_COUNT };
+enum sect { S_NONE = -1, S_GENERAL = 0, S_QUIET, S_BALANCE, S_GAMES, S_NVME, S_COUNT };
 
-static const char *const sect_names[S_COUNT] = { "general", "quiet", "balance", "games" };
+static const char *const sect_names[S_COUNT] = { "general", "quiet", "balance", "games", "nvme" };
 static const char *const general_keys[] = { "interval_ac_ms", "interval_battery_ms", "emergency_cpu_c",
-					    "emergency_gpu_c", "down_step_pct", "mode_ac", "mode_battery" };
+					    "emergency_gpu_c", "down_step_pct", "follow_power_profile", "mode_ac", "mode_battery" };
 static const char *const curve_keys[] = { "points", "off_below_c", "hysteresis_c", "min_run_s", "min_pct" };
 
 static int key_index(const char *const *keys, int n, const char *k)
@@ -204,34 +210,35 @@ static int parse_into(char *text, struct vx_config *c, char *err, size_t errlen)
 		val = trim(eq + 1);
 		if (sect == S_NONE)
 			return fail(err, errlen, lineno, "key \"%s\" outside any section", key);
-		ki = sect == S_GENERAL ? key_index(general_keys, 7, key) : key_index(curve_keys, 5, key);
-		if (ki < 0)
+		ki = sect == S_GENERAL ? key_index(general_keys, 8, key) : key_index(curve_keys, 5, key);
+		if (ki < 0 || (sect == S_NVME && ki != 0 && ki != 2))
 			return fail(err, errlen, lineno, "unknown key \"%s\" in [%s]", key, sect_names[sect]);
 		if (seen_key[sect] & (1u << ki))
 			return fail(err, errlen, lineno, "key \"%s\" in [%s] is repeated", key, sect_names[sect]);
 		seen_key[sect] |= 1u << ki;
 
 		if (sect != S_GENERAL && ki == 0) {
-			if (parse_points(val, &c->curve[sect - 1], err, errlen, lineno))
+			if (parse_points(val, sect == S_NVME ? &c->nvme : &c->curve[sect - 1], err, errlen, lineno))
 				return VX_CONF_ERROR;
 			continue;
 		}
-		if (sect == S_GENERAL && ki >= 5) {
+		if (sect == S_GENERAL && ki >= 6) {
 			int m = vx_mode_from_id(val);
 
 			if (m < VX_QUIET || m > VX_MAX)
 				return fail(err, errlen, lineno, "%s = \"%s\": must be quiet, balance, games or max", key, val);
-			*(ki == 5 ? &c->mode_ac : &c->mode_bat) = m;
+			*(ki == 6 ? &c->mode_ac : &c->mode_bat) = m;
 			continue;
 		}
 		if (parse_int(val, &v))
 			return fail(err, errlen, lineno, "\"%s\": \"%s\" is not an integer", key, val);
 		if (sect == S_GENERAL) {
-			int *dst[] = { &c->interval_ac_ms, &c->interval_bat_ms, &c->emerg_cpu, &c->emerg_gpu, &c->down_pct };
+			int *dst[] = { &c->interval_ac_ms, &c->interval_bat_ms, &c->emerg_cpu, &c->emerg_gpu,
+				       &c->down_pct, &c->follow_power_profile };
 
 			*dst[ki] = v;
 		} else {
-			struct vx_curve *cv = &c->curve[sect - 1];
+			struct vx_curve *cv = sect == S_NVME ? &c->nvme : &c->curve[sect - 1];
 			int *dst[] = { NULL, &cv->off_below, &cv->hysteresis, &cv->min_run_s, &cv->min_pct };
 
 			*dst[ki] = v;

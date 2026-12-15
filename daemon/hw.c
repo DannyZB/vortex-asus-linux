@@ -117,10 +117,14 @@ int hw_discover(struct hw *h)
 	int ret = 0;
 
 	h->hwmon[0] = h->cpu_temp[0] = h->gpu_temp[0] = h->ac[0] = '\0';
+	/* MV has an internal PCIe SSD. Treat a missing sensor as a fault even at boot. */
+	if (!h->nvme_expected &&
+	    (read_str("/sys/class/dmi/id/board_name", dir, sizeof(dir)) || !strcmp(dir, "N6506MV")))
+		h->nvme_expected = 1;
 	if (find_entry("/sys/class/hwmon", "hwmon", "name", "vortex", dir, sizeof(dir)) &&
 	    realpath(dir, real) && strlen(real) < sizeof(h->hwmon))
 		memcpy(h->hwmon, real, strlen(real) + 1);
-	else
+	else if (!h->dry_run)
 		ret = -ENODEV;
 	if (find_entry("/sys/class/thermal", "thermal_zone", "type", "x86_pkg_temp", dir, sizeof(dir)))
 		snprintf(h->cpu_temp, sizeof(h->cpu_temp), "%.*s/temp", (int)sizeof(h->cpu_temp) - 6, dir);
@@ -155,6 +159,62 @@ bool hw_read_gpu(struct hw *h, int *mc)
 	return read_temp(h->gpu_temp, mc);
 }
 
+/* Re-discover the hwmon node after resets and suspend. Never mix NVMe Composite
+ * with device-specific temperature sensors or network-attached controllers. */
+enum vx_nvme_status hw_read_nvme(struct hw *h, int *mc)
+{
+	const char *root = "/sys/class/nvme";
+	char base[HW_PATH_MAX], dir[HW_PATH_MAX], path[HW_PATH_MAX + 32], buf[64];
+	unsigned int count = 0;
+	struct dirent *d;
+	bool fault = false;
+	int temp, n;
+	DIR *controllers = opendir(root);
+
+	*mc = 0;
+	if (!controllers)
+		return h->nvme_expected ? VX_NVME_FAULT : VX_NVME_ABSENT;
+	while ((d = readdir(controllers))) {
+		if (strncmp(d->d_name, "nvme", 4))
+			continue;
+		n = snprintf(base, sizeof(base), "%s/%s", root, d->d_name);
+		if (n < 0 || (size_t)n >= sizeof(base)) {
+			fault = true;
+			continue;
+		}
+		snprintf(path, sizeof(path), "%s/transport", base);
+		if (read_str(path, buf, sizeof(buf))) {
+			fault = true;
+			continue;
+		}
+		if (strcmp(buf, "pcie"))
+			continue;
+		count++;
+		if (!find_entry(base, "hwmon", "name", "nvme", dir, sizeof(dir))) {
+			fault = true;
+			continue;
+		}
+		snprintf(path, sizeof(path), "%s/temp1_label", dir);
+		if (read_str(path, buf, sizeof(buf)) || strcmp(buf, "Composite")) {
+			fault = true;
+			continue;
+		}
+		snprintf(path, sizeof(path), "%s/temp1_input", dir);
+		if (!read_temp(path, &temp)) {
+			fault = true;
+			continue;
+		}
+		if (temp > *mc)
+			*mc = temp;
+	}
+	closedir(controllers);
+	if (count > h->nvme_expected)
+		h->nvme_expected = count;
+	if (fault || count < h->nvme_expected)
+		return VX_NVME_FAULT;
+	return count ? VX_NVME_OK : VX_NVME_ABSENT;
+}
+
 bool hw_on_ac(struct hw *h)
 {
 	long v;
@@ -185,10 +245,10 @@ static int write_attr(struct hw *h, const char *attr, const char *val)
 {
 	char path[HW_PATH_MAX + 32];
 
-	if (!*h->hwmon)
-		return -ENODEV;
 	if (h->dry_run)
 		return 0;
+	if (!*h->hwmon)
+		return -ENODEV;
 	snprintf(path, sizeof(path), "%s/%s", h->hwmon, attr);
 	return write_str(path, val);
 }
