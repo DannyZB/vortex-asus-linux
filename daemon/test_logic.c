@@ -140,7 +140,7 @@ static void test_emergency_and_gpu(void)
 	CHECK(p == 100 && st.reason == VX_R_EMERGENCY, "GPU 90 °C on AC, RTX active: 100 %%, got %d", p);
 	reset(VX_QUIET);
 	p = step(50, 90, false, true, 1000);
-	CHECK(p == 0 && !st.gpu_used, "on battery the GPU is ignored, got %d", p);
+	CHECK(p == 100 && st.gpu_used, "already active GPU on battery remains protected, got %d", p);
 	reset(VX_QUIET);
 	p = step(50, 90, true, false, 1000);
 	CHECK(p == 0 && !st.gpu_used, "RTX asleep: GPU ignored, got %d", p);
@@ -208,12 +208,12 @@ static void test_nvme(void)
 		in.nvme_mc = 45000;
 		in.now_ms = now;
 		p = vx_step(&st, &cfg, &in);
-		CHECK(p >= 25 && st.nvme_pct == 25, "cold floor in mode %d", m);
+		CHECK(p >= 25 && st.nvme_pct == (m == VX_GAMES ? 35 : m == VX_BALANCE ? 30 : 25), "cold floor in mode %d", m);
 		st.ramp_up = true;
 		in.nvme_mc = 70000;
 		in.now_ms += 1000;
 		p = vx_step(&st, &cfg, &in);
-		CHECK(p >= 85 && st.nvme_pct == 85, "no delay after a power change in mode %d", m);
+		CHECK(p >= 85 && st.nvme_pct == (m == VX_GAMES ? 95 : m == VX_BALANCE ? 90 : 85), "no delay after a power change in mode %d", m);
 		in.nvme_mc = 75000;
 		in.now_ms += 1000;
 		CHECK(vx_step(&st, &cfg, &in) == 100, "SSD at 75 °C in mode %d", m);
@@ -257,6 +257,28 @@ static void test_nvme(void)
 	CHECK(vx_step(&st, &cfg, &in) == VX_OUT_AUTO, "CPU failure releases even with hot storage");
 	CHECK(vx_profile_mode("power-saver") == VX_QUIET && vx_profile_mode("balanced") == VX_BALANCE &&
 	      vx_profile_mode("performance") == VX_GAMES && vx_profile_mode("unknown") == -1, "desktop profile mapping");
+}
+
+static void test_fan_health(void)
+{
+	struct vx_input in = { .cpu_ok = true, .cpu_mc = 55000, .nvme_status = VX_NVME_OK,
+			       .nvme_mc = 60000, .profile_mode = VX_GAMES, .rpm_fault = true };
+	reset(VX_MANUAL);
+	st.manual_pct = 10;
+	in.now_ms = now;
+	CHECK(vx_step(&st, &cfg, &in) == 70, "manual request cannot defeat the desktop SSD minimum");
+	in.now_ms += 4999;
+	CHECK(vx_step(&st, &cfg, &in) == 70, "allow the fan to spin up");
+	in.now_ms++;
+	CHECK(vx_step(&st, &cfg, &in) == 100 && st.reason == VX_R_RPM_FAIL, "lost RPM requests both at maximum");
+	in.rpm_fault = false;
+	in.now_ms += 1000;
+	CHECK(vx_step(&st, &cfg, &in) == 98 && st.reason == VX_R_NVME, "tach recovery");
+	in.gpu_active = true;
+	CHECK(vx_step(&st, &cfg, &in) == 100 && st.reason == VX_R_GPU_FAIL, "awake GPU without EC telemetry");
+	reset(VX_GAMES);
+	st.ramp_up = true;
+	CHECK(CPU(80) >= 90, "never delay a hot CPU on a power change");
 }
 
 static void test_pwm(void)
@@ -426,6 +448,7 @@ int main(void)
 	test_manual_max_switch();
 	test_pwm();
 	test_nvme();
+	test_fan_health();
 	test_config();
 	test_power_switch();
 	printf("%s: %d checks, %d failed\n", failures ? "FAIL" : "OK", checks, failures);

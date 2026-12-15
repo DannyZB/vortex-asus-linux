@@ -44,6 +44,8 @@ enum vx_nvme_status { VX_NVME_ABSENT, VX_NVME_OK, VX_NVME_FAULT };
 struct vx_input {
 	enum vx_nvme_status nvme_status;
 	int nvme_mc;
+	enum vx_mode profile_mode;	/* preserve this thermal minimum in manual mode */
+	bool rpm_fault;			/* commanded to run but at least one tach is missing or stalled */
 	bool cpu_ok;
 	int cpu_mc;			/* milli-°C */
 	bool gpu_ok;			/* GPU temperature was read (the caller reads it only if the RTX is active) */
@@ -54,7 +56,7 @@ struct vx_input {
 };
 
 enum vx_reason { VX_R_NONE, VX_R_CURVE, VX_R_MANUAL, VX_R_MAX, VX_R_EMERGENCY, VX_R_HOLD, VX_R_SENSOR_FAIL,
-		 VX_R_NVME, VX_R_NVME_FAIL };
+		 VX_R_NVME, VX_R_NVME_FAIL, VX_R_RPM_FAIL, VX_R_GPU_FAIL };
 
 struct vx_state {
 	enum vx_mode mode;
@@ -69,6 +71,8 @@ struct vx_state {
 	bool running;
 	uint64_t run_since_ms;
 	bool tref_valid;
+	bool rpm_pending;
+	uint64_t rpm_since_ms;
 	int nvme_ref_mc;
 	int nvme_pct;
 	int tref_mc;			/* temperature with hysteresis */

@@ -102,15 +102,28 @@ static int hysteresis(int prev, int mc, const struct vx_curve *cv)
 	return mc > prev ? mc : prev > limit ? limit : prev;
 }
 
+static enum vx_mode thermal_mode(const struct vx_state *s, const struct vx_input *in)
+{
+	if (s->mode != VX_MANUAL)
+		return s->mode;
+	return in->profile_mode < VX_MAX ? in->profile_mode : VX_GAMES;
+}
+
 /* Separate sensor, separate hysteresis. Never ramp up slowly to the SSD minimum. */
 static int nvme_floor(struct vx_state *s, const struct vx_config *c, const struct vx_input *in)
 {
+	enum vx_mode m = thermal_mode(s, in);
+	int pct;
+
 	if (in->nvme_status == VX_NVME_FAULT)
 		return 100;
 	if (in->nvme_status == VX_NVME_ABSENT)
 		return 0;
 	s->nvme_ref_mc = hysteresis(s->nvme_ref_mc, in->nvme_mc, &c->nvme);
-	return vx_curve_eval(&c->nvme, s->nvme_ref_mc);
+	pct = vx_curve_eval(&c->nvme, s->nvme_ref_mc);
+	/* The desktop can add cooling but never take it away from the drive. */
+	pct += m == VX_GAMES ? 10 : m == VX_BALANCE ? 5 : 0;
+	return pct > 100 ? 100 : pct;
 }
 
 int vx_step(struct vx_state *s, const struct vx_config *c, const struct vx_input *in)
@@ -126,6 +139,9 @@ int vx_step(struct vx_state *s, const struct vx_config *c, const struct vx_input
 	s->started = true;
 	s->last_ms = in->now_ms;
 	s->nvme_pct = nvme_floor(s, c, in);
+	if (in->rpm_fault && !s->rpm_pending)
+		s->rpm_since_ms = in->now_ms;
+	s->rpm_pending = in->rpm_fault;
 
 	/* --- CPU sensor --- */
 	if (in->cpu_ok) {
@@ -149,9 +165,9 @@ int vx_step(struct vx_state *s, const struct vx_config *c, const struct vx_input
 		return (s->out_m + 500) / 1000;
 	}
 
-	/* --- temperature: max(CPU, GPU); GPU only on AC and only if the RTX is already active --- */
+	/* Include the EC GPU thermometer only when the RTX is already active. */
 	t = s->cpu_last_mc;
-	s->gpu_used = in->on_ac && in->gpu_active && in->gpu_ok;
+	s->gpu_used = in->gpu_active && in->gpu_ok;
 	if (s->gpu_used && in->gpu_mc > t)
 		t = in->gpu_mc;
 	s->temp_mc = t;
@@ -163,6 +179,17 @@ int vx_step(struct vx_state *s, const struct vx_config *c, const struct vx_input
 		return 100;
 	}
 
+	if (s->rpm_pending && in->now_ms - s->rpm_since_ms >= 5000) {
+		/* Keep the remaining fan at full duty if the other one stalls. */
+		s->reason = VX_R_RPM_FAIL;
+		set_out(s, 100000, in->now_ms);
+		return 100;
+	}
+	if (in->gpu_active && !in->gpu_ok) {
+		s->reason = VX_R_GPU_FAIL;
+		set_out(s, 100000, in->now_ms);
+		return 100;
+	}
 	if (in->nvme_status == VX_NVME_FAULT) {
 		s->reason = VX_R_NVME_FAIL;
 		set_out(s, 100000, in->now_ms);
@@ -186,7 +213,7 @@ int vx_step(struct vx_state *s, const struct vx_config *c, const struct vx_input
 	}
 
 	/* --- curve with hysteresis: follow rises at once, falls only after a drop of hysteresis °C --- */
-	cv = &c->curve[s->mode == VX_MANUAL ? VX_QUIET : s->mode];
+	cv = &c->curve[thermal_mode(s, in)];
 	if (!s->tref_valid || s->tref_mode != s->mode)
 		s->tref_mc = t;
 	else
@@ -216,7 +243,7 @@ int vx_step(struct vx_state *s, const struct vx_config *c, const struct vx_input
 	out = s->out_m;
 	step = (int)((int64_t)c->down_pct * 1000 * (int64_t)dt / 2000);
 	if (tgt_m >= out) {
-		if (s->ramp_up && tgt_m > out) {
+		if (s->ramp_up && tgt_m > out && t < 70000) {
 			out += 2 * step;
 			if (out < cv->min_pct * 1000)
 				out = cv->min_pct * 1000;	/* start at the minimum, never below it */
@@ -296,6 +323,8 @@ const char *vx_reason_id(enum vx_reason r)
 	case VX_R_SENSOR_FAIL:	return "sensor-fail";
 	case VX_R_NVME:		return "nvme";
 	case VX_R_NVME_FAIL:	return "nvme-fail";
+	case VX_R_RPM_FAIL:	return "rpm-fail";
+	case VX_R_GPU_FAIL:	return "gpu-fail";
 	default:		return "none";
 	}
 }

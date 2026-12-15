@@ -17,6 +17,7 @@
 static const struct { const char *id, *name; } modes[] = {
 	{ "quiet", "Silent" }, { "balance", "Balanced" }, { "games", "Gaming" },
 	{ "max", "Max" }, { "manual", "Manual" }, { "auto", "Follow desktop / power source" },
+	{ "boost", "Full speed for 2 minutes" },
 };
 
 static const char *mode_name(const char *id)
@@ -32,7 +33,7 @@ static const char *mode_name(const char *id)
 static void usage(void)
 {
 	printf("vortex status              — mode, speed, temperatures, fan RPM\n"
-	       "vortex mode <mode>         — auto, quiet (Silent), balance (Balanced), games (Gaming), max (Max), manual (Manual)\n"
+	       "vortex mode <mode>         — auto, boost (2 min), quiet (Silent), balance (Balanced), games (Gaming), max (Max), manual (Manual)\n"
 	       "vortex manual <percent>    — Request 0 or 10..100. Thermal minimums still apply.\n"
 	       "vortex mode auto           — Follow the desktop profile or AC/battery defaults.\n"
 	       "Overrides last until the next power source or desktop profile change or reboot.\n");
@@ -64,6 +65,9 @@ static const char *control_text(const char *c)
 	if (!strcmp(c, "write-fail")) return "driver write failed, requesting EC control";
 	if (!strcmp(c, "manual")) return "manual";
 	if (!strcmp(c, "max")) return "max";
+	if (!strcmp(c, "boost")) return "temporary boost";
+	if (!strcmp(c, "rpm-fail")) return "check fans / missing RPM";
+	if (!strcmp(c, "gpu-fail")) return "GPU temperature unavailable";
 	if (!strcmp(c, "emergency")) return "EMERGENCY (overheat)";
 	if (!strcmp(c, "hold")) return "holding last % (sensor read failed)";
 	if (!strcmp(c, "ec-auto")) return "handed back to the laptop (EC)";
@@ -77,7 +81,7 @@ static int status(sd_bus *bus)
 	int on_ac = 0, gpu_active = 0, pct = -1, rpm_c = -1, rpm_g = -1, r;
 	double tc = -1, tg = -1, tn = -1;
 	int floor = -1, override = 0;
-	uint32_t manual = 0;
+	uint32_t manual = 0, remaining = 0;
 
 	r = get_s(bus, "Mode", &mode);
 	if (r < 0)
@@ -86,6 +90,7 @@ static int status(sd_bus *bus)
 	get_s(bus, "ModeBattery", &mbat);
 	get_s(bus, "Control", &ctl);
 	get_s(bus, "PowerProfile", &profile);
+	get_basic(bus, "BoostSeconds", 'u', &remaining);
 	get_basic(bus, "Override", 'b', &override);
 	get_basic(bus, "NvmeTemp", 'd', &tn);
 	get_basic(bus, "NvmeFloor", 'i', &floor);
@@ -109,6 +114,8 @@ static int status(sd_bus *bus)
 	printf("Control:     %s", ctl ? control_text(ctl) : "?");
 	if (pct >= 0)
 		printf(", %d %%", pct);
+	if (remaining)
+		printf(" (%u s left)", remaining);
 	printf("\n");
 	if (tc >= 0)
 		printf("CPU:         %.0f °C", tc);
@@ -118,7 +125,7 @@ static int status(sd_bus *bus)
 	if (tg >= 0)
 		printf("GPU:         %.0f °C (RTX active)", tg);
 	else
-		printf("GPU:         not used (%s)", !on_ac ? "on battery" : gpu_active ? "read failed" : "RTX asleep");
+		printf("GPU:         not used (%s)", gpu_active ? "read failed" : "RTX asleep");
 	printf(", fan %d RPM\n", rpm_g);
 	if (tn >= 0)
 		printf("NVMe:        %.1f °C composite, minimum %d %% on both fans\n", tn, floor);
