@@ -56,11 +56,14 @@ export default class VortexExtension extends Extension {
             this._fans.label.text = 'Fan speeds unavailable';
             return;
         }
+        this._auto.label.text = s.PowerProfile ? 'Follow Power Mode' : 'Follow AC / Battery';
         const duty = s.Percent >= 0 ? `${s.Percent}%` : '—';
         if (warning(s))
             this._tile.subtitle = 'Check cooling';
         else if (boosting)
             this._tile.subtitle = `${countdown(s.BoostSeconds)} remaining`;
+        else if (s.NvmeFloor === 0)
+            this._tile.subtitle = `CPU ${temp(s.CpuTemp)} · ${duty}`;
         else
             this._tile.subtitle = `SSD ${temp(s.NvmeTemp)} · ${duty}`;
         this._tile.menu.setHeader(this._icon, profileName(s.PowerProfile), `${stateLabel(s)} · ${duty}`);

@@ -18,7 +18,7 @@ export const countdown = sec => `${Math.floor(sec / 60)}:${String(sec % 60).padS
 export const stateLabel = s => ({
     curve: 'CPU / GPU curve',
     nvme: 'SSD curve',
-    manual: 'Manual minimum',
+    manual: s.NvmeFloor > 0 ? 'Manual minimum' : 'Manual speed',
     max: 'Maximum cooling',
     boost: 'Temporary boost',
     emergency: 'High temperature',

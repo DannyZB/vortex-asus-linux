@@ -2,7 +2,7 @@
 # Vortex fan service.
 [Unit]
 Description=Vortex fan control for ASUS N6506MJ and N6506MV
-Documentation=https://github.com/DannyZB/vortex-asus-linux/tree/n6506mv-ssd
+Documentation=https://github.com/DannyZB/vortex-asus-linux
 # Fresh kernels can require a DKMS build and module load during boot.
 After=systemd-modules-load.service dkms.service dbus.service polkit.service
 Wants=dbus.service

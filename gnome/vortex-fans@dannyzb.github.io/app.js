@@ -105,7 +105,7 @@ function openWindow(app) {
     slider.set_round_digits(0);
     slider.set_value(50);
     const selected = new Gtk.Label({label: '50%', width_chars: 5, css_classes: ['heading']});
-    slider.update_property([Gtk.AccessibleProperty.LABEL], ['Minimum fan speed in percent']);
+    slider.update_property([Gtk.AccessibleProperty.LABEL], ['Fan speed in percent']);
     slider.connect('value-changed', () => {
         selected.label = Math.round(slider.get_value()) + '%';
     });
@@ -130,21 +130,24 @@ function openWindow(app) {
         boost.sensitive = ready;
         boost.label = boosting ? 'End Boost  ·  ' + countdown(s.BoostSeconds) : 'Boost for 2 Minutes';
         follow.visible = ready && s.Override && !boosting;
-        minimum.sensitive = ready && s.NvmeTemp >= 0 && !boosting;
+        follow.label = s?.PowerProfile ? 'Follow Power Mode' : 'Follow AC / Battery';
+        const fixed = s?.NvmeTemp === -1 && s.NvmeFloor === 0;
+        minimum.title = fixed ? 'Fixed Fan Speed' : 'Minimum Fan Speed';
+        minimum.sensitive = ready && (fixed || s.NvmeTemp >= 0) && !boosting;
         if (!minimum.sensitive)
             minimum.expanded = false;
         if (ready && previousMinimum !== s.ManualPercent) {
             previousMinimum = s.ManualPercent;
             slider.set_value(Math.max(25, s.ManualPercent));
         }
-        minimum.subtitle = s?.Mode === 'manual' ? s.ManualPercent + '% minimum' :
+        minimum.subtitle = s?.Mode === 'manual' ? s.ManualPercent + (fixed ? '% fixed' : '% minimum') :
             boosting ? 'Boost active' : ready ? 'Automatic' : 'Unavailable';
         title.subtitle = s ? (s.OnAC ? 'Plugged in' : 'On battery') + '  ·  ' +
             (s.GpuActive ? 'RTX ' + temp(s.GpuTemp) : 'RTX asleep') : 'Offline';
         reason.label = s ? stateLabel(s) : 'Fan service offline';
         reason.css_classes = warning(s) || !s ? ['heading', 'warning'] : ['heading'];
         floor.label = s?.NvmeTemp >= 0 ? 'SSD minimum ' + s.NvmeFloor + '%' :
-            s ? 'SSD temperature unavailable' : 'Waiting for vortexd';
+            fixed ? 'SSD cooling inactive' : s ? 'SSD temperature unavailable' : 'Waiting for vortexd';
         duty.label = s?.Percent >= 0 ? s.Percent + '%' : '—';
         bar.fraction = s?.Percent >= 0 ? s.Percent / 100 : 0;
         ssd.value.label = temp(s?.NvmeTemp);
@@ -159,7 +162,9 @@ function openWindow(app) {
         else if (boosting)
             detail.label = 'Both fans return to automatic control when the timer ends.';
         else if (minimum.expanded || s.Mode === 'manual')
-            detail.label = 'Fans can run faster if needed. Changing Power Mode or power source clears the minimum.';
+            detail.label = fixed ?
+                'Fixed speed replaces the curve. Temperature and fan fault protections still apply.' :
+                'Fans can run faster if needed. Returning to automatic control clears the minimum.';
         else if (s.Override)
             detail.label = 'Fan override active  ·  ' + s.ModeName;
         else
