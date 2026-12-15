@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * vortex_ec — fans of the ASUS Vivobook Pro 15 OLED N6506MJ (BIOS N6506MJ.313, EC 18.239).
+ * vortex_ec — fans of the ASUS Vivobook Pro 15 OLED N6506MJ or N6506MV (matching BIOS .313, EC 18.239).
  *
  * hwmon "vortex" (channels: 1 = CPU, 2 = GPU):
  *   fanN_input   RPM from the EC RAM window (F0TS/F1TS = tach period; RPM = 2155700 / period)
@@ -42,7 +42,7 @@
  *   unavailable (no EC port access, e.g. another driver holds 0x25C-0x25D: nothing was read or written),
  *   plus one kernel log line with the values. Works on battery and on AC.
  *
- * The module loads only on ASUSTeK N6506MJ with BIOS N6506MJ.313 and EC firmware 18.239 (DMI); otherwise -ENODEV
+ * The module requires an exact board/BIOS pair and EC 18.239 (DMI). On MV auto_unclamp is rejected
  * before any port access. It is never auto-loaded by hardware match.
  */
 #include <linux/module.h>
@@ -356,6 +356,15 @@ static const struct dmi_system_id vortex_dmi[] = {
 			DMI_EXACT_MATCH(DMI_EC_FIRMWARE_RELEASE, "18.239"),
 		},
 	},
+	{
+		.ident = "ASUS Vivobook Pro 15 N6506MV",
+		.matches = {
+			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "ASUSTeK COMPUTER INC."),
+			DMI_EXACT_MATCH(DMI_BOARD_NAME, "N6506MV"),
+			DMI_EXACT_MATCH(DMI_BIOS_VERSION, "N6506MV.313"),
+			DMI_EXACT_MATCH(DMI_EC_FIRMWARE_RELEASE, "18.239"),
+		},
+	},
 	{ }
 };
 /* No MODULE_DEVICE_TABLE on purpose: never auto-loaded by hardware match, only via /etc/modules-load.d. */
@@ -538,7 +547,7 @@ static int __aei_write_fixed(u16 addr, u8 val, u8 read_val)
 
 /* ================= HealthyTable: allow-lists ================= */
 
-/* As the vendor tool does: query the version before every 0xDD; 0 / 0xFF / error → stop. */
+/* Require the measured protocol version before every 0xDD on these two .313 builds. */
 static int ht_ready(void)
 {
 	static const u8 q[] = { 0x50 };
@@ -547,7 +556,7 @@ static int ht_ready(void)
 
 	if (ret)
 		return ret;
-	return (ver && ver != 0xFF) ? 0 : -EIO;
+	return ver == 0x12 ? 0 : -EPROTO;
 }
 
 /* Read: only 0x30 (fan count) and 0x31 (manual flag of the selected fan). */
@@ -593,7 +602,11 @@ static int ht_get_manual(struct vortex *v, int ch, u8 *mode)
 {
 	int ret = ht_write(v, HT_ITEM_SELECT, ht_index[ch]);
 
-	return ret ? ret : ht_read(HT_ITEM_MANUAL, mode);
+	if (!ret)
+		ret = ht_read(HT_ITEM_MANUAL, mode);
+	if (!ret && *mode > 1)
+		return -EPROTO;
+	return ret;
 }
 
 /* Like SetAll on Windows: select → manual 1 → PWM. Under v->ctl. */
@@ -677,12 +690,16 @@ static int vortex_release_once(struct vortex *v, const char *why)
 	return err;
 }
 
-static void vortex_release_locked(struct vortex *v, const char *why)
+static int vortex_release_locked(struct vortex *v, const char *why)
 {
 	if (!v->written)
-		return;			/* nothing was written to the EC, nothing to release */
-	if (vortex_release_once(v, why) && vortex_release_once(v, "retry"))
-		dev_crit(v->dev, "WARNING: manual mode may still be active. See RECOVERY.md\n");
+		return 0;
+	if (vortex_release_once(v, why) && vortex_release_once(v, "retry")) {
+		dev_crit(v->dev, "WARNING: manual mode may still be active. See docs/recovery.md\n");
+		return -EIO;
+	}
+	v->written = false;
+	return 0;
 }
 
 /* Sleep / reboot / unload: block manual mode, stop the watchdog, return to auto. */
@@ -813,6 +830,7 @@ static struct thermal_zone_device *vortex_get_tz(struct vortex *v)
 static int vortex_set_enable(struct vortex *v, int ch, long val)
 {
 	int mc = 0, ret;
+	u8 mode;
 
 	if (val != ENABLE_MANUAL && val != ENABLE_AUTO)
 		return -EINVAL;
@@ -821,10 +839,12 @@ static int vortex_set_enable(struct vortex *v, int ch, long val)
 	v->last_pulse = jiffies;
 	if (val == ENABLE_AUTO) {
 		ret = 0;
-		if (v->manual[ch]) {
+		if (!vortex_any_manual(v) && v->written) {
+			ret = vortex_release_locked(v, "service retry");
+		} else if (v->manual[ch]) {
 			v->manual[ch] = false;
 			if (!vortex_any_manual(v))
-				vortex_release_locked(v, "service");
+				ret = vortex_release_locked(v, "service");
 			else {
 				/* this fan only: select → manual 0 → PWM 0 */
 				ret = ht_write(v, HT_ITEM_SELECT, ht_index[ch]);
@@ -852,6 +872,10 @@ static int vortex_set_enable(struct vortex *v, int ch, long val)
 	v->pwm_since[ch] = jiffies;
 	v->rpm_warned[ch] = false;
 	ret = ht_apply(v, ch);
+	if (!ret)
+		ret = ht_get_manual(v, ch, &mode);
+	if (!ret && mode != 1)
+		ret = -EIO;
 	if (ret) {
 		dev_err(v->dev, "%s fan: write error %d, returning to auto\n", fan_name[ch], ret);
 		vortex_release_locked(v, "write error");
@@ -1071,7 +1095,10 @@ static bool vortex_init_control(struct vortex *v)
 	if (left) {
 		dev_warn(dev, "EC was left in manual mode from last time; returning to auto\n");
 		v->written = true;
-		vortex_release_locked(v, "on load");
+		if (vortex_release_locked(v, "on load")) {
+			mutex_unlock(&v->ctl);
+			return false;
+		}
 	}
 	mutex_unlock(&v->ctl);
 	return true;
@@ -1109,8 +1136,14 @@ static int vortex_probe(struct platform_device *pdev)
 	if (v->ctl_ok) {
 		v->pm_nb.notifier_call = vortex_pm_cb;
 		v->reboot_nb.notifier_call = vortex_reboot_cb;
-		register_pm_notifier(&v->pm_nb);
-		register_reboot_notifier(&v->reboot_nb);
+		ret = register_pm_notifier(&v->pm_nb);
+		if (ret)
+			return ret;
+		ret = register_reboot_notifier(&v->reboot_nb);
+		if (ret) {
+			unregister_pm_notifier(&v->pm_nb);
+			return ret;
+		}
 		v->notifiers = true;
 	}
 
@@ -1156,9 +1189,15 @@ static int __init vortex_init(void)
 	int ret;
 
 	if (!dmi_check_system(vortex_dmi)) {
-		pr_info("vortex_ec: not an ASUS N6506MJ with BIOS N6506MJ.313 / EC 18.239 (BIOS %s, EC %s) - not loading\n",
+		pr_info("vortex_ec: unsupported board/BIOS pair, need N6506MJ or N6506MV with matching .313 / EC 18.239 (BIOS %s, EC %s) - not loading\n",
 			dmi_get_system_info(DMI_BIOS_VERSION) ?: "?", dmi_get_system_info(DMI_EC_FIRMWARE_RELEASE) ?: "?");
 		return -ENODEV;
+	}
+
+	/* The optional power-limit workaround is unrelated to fan control and MJ-only. */
+	if (auto_unclamp && !dmi_match(DMI_BOARD_NAME, "N6506MJ")) {
+		pr_err("vortex_ec: auto_unclamp unsupported on this model\n");
+		return -EINVAL;
 	}
 
 	ret = platform_driver_register(&vortex_driver);
@@ -1188,7 +1227,7 @@ module_init(vortex_init);
 module_exit(vortex_exit);
 
 MODULE_AUTHOR("Timur Mirzoev");
-MODULE_DESCRIPTION("Vortex: fan control for ASUS Vivobook Pro 15 N6506MJ");
-MODULE_VERSION("0.3.1");
+MODULE_DESCRIPTION("Vortex: fan control for ASUS Vivobook Pro 15 N6506MJ and N6506MV");
+MODULE_VERSION("0.3.1.mv1");
 MODULE_SOFTDEP("pre: x86_pkg_temp_thermal");	/* CPU sensor first, when loaded by modprobe */
 MODULE_LICENSE("GPL");
