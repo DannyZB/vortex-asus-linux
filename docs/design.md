@@ -4,6 +4,8 @@ The `vortex_ec` module owns the EC ports. Its hwmon attributes provide the two t
 
 ## Profile selection
 
+At startup the service reads the DMI board name. N6506MJ keeps the original AC/battery policy and fixed manual speeds. On MJ, `follow_power_profile = 1` under `[general]` enables desktop switching. Adding `[nvme]` independently enables the SSD curve, with built-in points if the section is empty. N6506MV enables both by default and always requires an SSD reading. If the board name is unavailable the service uses the MV defaults. The kernel still checks the exact board and firmware before granting control.
+
 With `follow_power_profile = 1`, the service reads `ActiveProfile` from `org.freedesktop.UPower.PowerProfiles` asynchronously at start, resume and desktop ownership or property changes. A changed profile schedules an immediate tick. Vortex never sets the desktop profile.
 
 | Desktop | Curve | Additional SSD demand |
@@ -12,7 +14,7 @@ With `follow_power_profile = 1`, the service reads `ActiveProfile` from `org.fre
 | balanced | balance | 5 points |
 | performance | games | 10 points |
 
-Without a valid desktop profile, `mode_ac` and `mode_battery` apply. They default to games on AC and quiet on battery. Manual mode on a machine with an NVMe sensor adds a minimum to the active power curve. Boost requests full speed for 120 seconds. Selecting `auto` clears any override. The next profile or power source change clears it too. Sleep cancels a timed boost.
+Without a valid desktop profile, `mode_ac` and `mode_battery` apply. They default to games on AC and quiet on battery. Manual mode with a monitored NVMe sensor adds a minimum to the active power curve. Boost requests full speed for 120 seconds. Selecting `auto` clears any override. The next profile or power source change clears it too. Sleep cancels a timed boost.
 
 ## Cooling demand
 
@@ -54,4 +56,4 @@ Name and interface `org.vortex.Fan1`, path `/org/vortex/Fan1`. Root owns the nam
 
 Unavailable readings use −1. `Control` can be `curve`, `nvme`, `manual`, `max`, `boost`, `emergency`, `hold`, `rpm-fail`, `gpu-fail`, `nvme-fail`, `write-fail`, `ec-auto` or `paused`. Property signals cover mode, source, profile, manual percentage, control and whole-degree CPU/GPU changes. Read `GetAll` for a single snapshot including RPMs, SSD minimum and time remaining.
 
-`SetMode(s)` accepts `auto`, `boost`, `quiet`, `balance`, `games`, `max` or `manual`. `SetManualPercent(u)` accepts zero or 10–100. With a working SSD sensor these values cannot reduce automatic cooling. The GNOME slider starts at 25%. On hardware without an expected SSD sensor, a manual setting of zero can stop fans until an emergency. The MV treats an absent drive as a fault.
+`SetMode(s)` accepts `auto`, `boost`, `quiet`, `balance`, `games`, `max` or `manual`. `SetManualPercent(u)` accepts zero or 10–100. With a working SSD sensor these values cannot reduce automatic cooling. The GNOME slider starts at 25%. When SSD cooling is inactive, a manual setting of zero can stop fans until an emergency. The MV treats an absent drive as a fault.

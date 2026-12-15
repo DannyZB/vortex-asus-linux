@@ -24,11 +24,17 @@ The .313 firmware’s `FANL` method sends `Notify(NPCF, 0xC0)` even if the reque
 
 The profiles disable TuneD’s `[acpi]` plugin. CPU and fan settings still change. ASUS firmware power limits stay at the existing platform preset, which can differ from GNOME. Hotkeys, AC events, other software or firmware can still change it. Leaving the old TuneD profile can restore its previous preset once. Avoid competing ASUS profile writers if GNOME owns the selection. Keep firmware thermal protection enabled.
 
+On the test MV, the first transition out of the old setup briefly resumed the GPU. After it suspended, switching to Performance, Balanced and Power Saver changed the fan mode and Intel preference on all 22 logical CPUs. The firmware preset stayed at Balanced and neither the NVIDIA GPU nor its HDMI audio function accumulated any additional runtime-active milliseconds during those switches.
+
 The two fan motors are independent of [NVIDIA runtime power management](https://download.nvidia.com/XFree86/Linux-x86_64/615.78.08/README/dynamicpowermanagement.html). On the tested machine, this read-only check shows current status and cumulative active milliseconds, without opening the graphics device.
 
 ```sh
 cat /sys/bus/pci/devices/0000:01:00.0/power/{runtime_status,runtime_active_time}
 ```
+
+## Existing thermal guard
+
+The [thermal guard](thermal-guard) is the existing local CPU protection script from the test MV. It is included for comparison and is not installed by Vortex. The script leaves fan requests to Vortex while the driver is present, requests processor cooling when hot and releases only a turbo cap it applied, subject to the active TuneD profile. Its thresholds, thermal zone names and Intel P-state controls are specific to that setup. Vortex does not require this script or a second fan service.
 
 ## Files and activation
 

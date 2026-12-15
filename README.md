@@ -1,13 +1,13 @@
 # Vortex for ASUS Vivobook Pro 15 OLED on Linux
 
-This fork adds **N6506MV.313**, NVMe-aware cooling, GNOME Power Mode support, and a two-minute fan boost to [Timur Mirzoev’s Vortex](https://github.com/TimurMirzoev/vortex-asus-linux). Both fans respond to the SSD even when the CPU is cool and the NVIDIA GPU is asleep.
+This fork adds **N6506MV.313**, NVMe-aware cooling, GNOME Power Mode support, and a two-minute fan boost to [Timur Mirzoev’s Vortex](https://github.com/TimurMirzoev/vortex-asus-linux). On the MV, both fans respond to the SSD even when the CPU is cool and the NVIDIA GPU is asleep.
 
 > **Hardware-specific driver.** Vortex writes to the embedded controller (EC). It accepts only the exact combinations below and checks the fan protocol before control. Read [recovery](docs/recovery.md) before installing. Back up important data. Stop heavy work if temperatures keep climbing or a fan stops.
 
 | Board | BIOS | EC | Evidence |
 |---|---|---|---|
 | N6506MV | N6506MV.313 | 18.239 | Both fans, full speed, watchdog and GNOME tested on Fedora 44 |
-| N6506MJ | N6506MJ.313 | 18.239 | Original upstream hardware. This fork has not been retested on MJ. |
+| N6506MJ | N6506MJ.313 | 18.239 | Upstream hardware. Legacy behavior compared in simulation only. |
 
 Check your board first. Other firmware needs separate validation. Never cross-flash a different model or bypass the hardware checks.
 
@@ -15,19 +15,25 @@ Check your board first. Other firmware needs separate validation. Never cross-fl
 cat /sys/class/dmi/id/{sys_vendor,board_name,bios_version,ec_firmware_release}
 ```
 
+## Upgrading an N6506MJ
+
+The MJ keeps its existing configuration, Gaming on AC and Silent on battery by default, and the original fixed-speed override including 0%. An SSD alone does not change those defaults. To opt in, uncomment `follow_power_profile = 1` under `[general]` for desktop switching or the `[nvme]` section for SSD cooling in [vortexd.conf](daemon/vortexd.conf). Each works independently. Reload with `sudo systemctl reload vortexd`.
+
+Both boards check the fan protocol and manual flags, watch for missing fan feedback, and monitor an already active GPU on battery. These protections can override manual requests. Keep the MJ battery workaround on MJ only. The [hardware notes](docs/hardware.md) describe what was tested.
+
 ## Everyday controls
 
 | Action | Command |
 |---|---|
 | Show cooling demand, temperatures and both measured speeds | `vortex status` |
-| Follow the desktop again | `vortex mode auto` |
+| Resume automatic control | `vortex mode auto` |
 | Run both fans at maximum for two minutes | `vortex mode boost` |
 | Request a 70% minimum on the MV | `vortex manual 70` |
 | Open Fan Control on GNOME | `gtk-launch io.github.dannyzb.Vortex` |
 | Return to firmware cooling and stop the service | `sudo systemctl stop vortexd` |
 | Resume Vortex cooling | `sudo systemctl start vortexd` |
 
-The **Power Mode** submenu selects Power Saver, Balanced or Performance. The main GNOME 50 tile toggles between Balanced and the last other selection. Use its arrow for an exact choice. The service listens to the desktop and never writes a power profile.
+With desktop control enabled, the **Power Mode** submenu selects Power Saver, Balanced or Performance. The main GNOME 50 tile toggles between Balanced and the last other selection. Use its arrow for an exact choice. The service listens to the desktop and never writes a power profile.
 
 | GNOME | Vortex | SSD minimum at 60°C | 65°C | 70°C | 75°C |
 |---|---|---:|---:|---:|---:|
@@ -37,7 +43,7 @@ The **Power Mode** submenu selects Power Saver, Balanced or Performance. The mai
 
 These are rising-temperature values from the supplied curve. CPU, active GPU or recent heat can keep the fans faster. The percentage is a **command**. Check both RPM readings to confirm movement. The GPU-side fan cools the chassis even when the NVIDIA chip sleeps.
 
-`auto` follows the desktop or, if unavailable, AC and battery defaults. Choose `quiet`, `balance`, `games`, `max` or `manual` to override. Power source or desktop profile changes and service restarts clear overrides. Boost also ends on sleep. Only the manual percentage is saved. On systems with no expected NVMe sensor, manual mode retains the upstream 0 or 10–100% fixed-speed behavior.
+`auto` follows the desktop when enabled and available, falling back to AC and battery defaults. Choose `quiet`, `balance`, `games`, `max` or `manual` to override. Power source or desktop profile changes and service restarts clear overrides. Boost also ends on sleep. Only the manual percentage is saved. Without SSD cooling, manual mode retains the upstream 0 or 10–100% fixed-speed behavior.
 
 ## Install on Fedora
 

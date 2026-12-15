@@ -2,6 +2,12 @@
 
 This document covers only the matching .313 BIOS builds with EC 18.239. Upstream observations below are from the MJ unless marked otherwise. No vendor firmware or ACPI tables are included.
 
+## N6506MJ compatibility
+
+Compared the upstream service at `b34529c` with this fork using the original MJ configuration, a private D-Bus session and simulated sysfs in dry-run mode. Inputs included an MJ board name, CPU at 45°C, SSD at 55°C, a sleeping GPU and desktop Power Saver. Both selected Gaming on AC at 45%, allowed a 0% manual request, switched to Silent when unplugged and slowed to 32% about six seconds later. Both started at 0% when launched on battery. This comparison exercised the services and their clients. It did not exercise an MJ embedded controller.
+
+The protocol version check now requires the observed `0x12` reply and manual flags must read 0 or 1. The original MJ DMI match and optional battery workaround remain in place.
+
 ## N6506MV validation
 
 The two model-specific .313 archives differ. The embedded 128 KiB PEGA_EC payload starting at file offset `0x52f` and the checksum-valid 529,409-byte DSDT were byte-identical.
