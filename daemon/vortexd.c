@@ -66,6 +66,7 @@ struct daemon {
 	int shown_cpu, shown_gpu;	/* whole °C last signalled for the panel (-1 = none) */
 };
 
+__attribute__((format(printf, 2, 3)))
 static void vlog(int prio, const char *fmt, ...)
 {
 	va_list ap;

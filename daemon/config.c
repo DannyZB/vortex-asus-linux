@@ -13,6 +13,7 @@
 #define CONF_MAX_SIZE	(64 * 1024)
 #define LINE_MAX_LEN	512
 
+__attribute__((format(printf, 4, 5)))
 static int fail(char *err, size_t errlen, int line, const char *fmt, ...)
 {
 	char msg[256];
