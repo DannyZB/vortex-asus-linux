@@ -59,7 +59,7 @@ Item {
                 title: "GPU"
                 rpm: card.b.gpuRpm
                 temp: card.b.gpuTemp
-                tempNote: !card.b.available ? "" : !card.b.onAC ? "not read on battery" : (!card.b.gpuActive ? "RTX asleep" : "")
+                tempNote: !card.b.available ? "" : !card.b.gpuActive ? "RTX asleep" : card.b.gpuTemp < 0 ? "unavailable" : ""
             }
         }
 
@@ -114,7 +114,7 @@ Item {
             RowLayout {
                 Layout.fillWidth: true
                 Text {
-                    text: "Manual speed"
+                    text: card.b.nvmeFloor > 0 ? "Manual minimum" : "Manual speed"
                     color: Theme.textDim
                     font.family: Theme.textFont
                     font.pixelSize: 12
@@ -122,7 +122,7 @@ Item {
                 Item { Layout.fillWidth: true }
                 Text {
                     readonly property int v: card.dragPct >= 0 ? card.dragPct : card.b.manualPercent
-                    text: v === 0 ? "stop" : v + " %"
+                    text: v === 0 && card.b.nvmeFloor === 0 ? "stop" : v + " %"
                     color: Theme.text
                     font.family: Theme.textFont
                     font.pixelSize: 12

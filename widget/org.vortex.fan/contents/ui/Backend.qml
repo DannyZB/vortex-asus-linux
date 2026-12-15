@@ -25,6 +25,8 @@ QtObject {
     readonly property int percent: v(p.Percent, -1)
     readonly property int manualPercent: v(p.ManualPercent, 50)
     readonly property real cpuTemp: v(p.CpuTemp, -1)
+    readonly property real nvmeTemp: v(p.NvmeTemp, -1)
+    readonly property int nvmeFloor: v(p.NvmeFloor, 0)
     readonly property real gpuTemp: v(p.GpuTemp, -1)
     readonly property bool gpuActive: v(p.GpuActive, false)
     readonly property int cpuRpm: v(p.CpuRpm, -1)
@@ -46,14 +48,20 @@ QtObject {
 
     // Warnings are shown by colour only (orange = hot, red = emergency)
     readonly property bool alarm: available && control === "emergency"
-    readonly property bool warning: available && (control === "ec-auto" || control === "hold")
+    readonly property bool warning: available && (control === "ec-auto" || control === "hold" || control.endsWith("-fail"))
 
     readonly property string statusText: {
         if (!available)
-            return "service not running · laptop in control";
+            return "Fan service offline · check cooling";
         switch (control) {
         case "curve": return "Vortex in control · curve";
-        case "manual": return "Vortex in control · manual";
+        case "manual": return nvmeFloor > 0 ? "Manual minimum" : "Manual speed";
+        case "nvme": return nvmeTemp >= 0 ? "SSD " + Math.round(nvmeTemp) + " °C · minimum " + nvmeFloor + " %" : "SSD curve";
+        case "boost": return "Temporary boost · 100 %";
+        case "nvme-fail": return "SSD sensor unavailable · check cooling";
+        case "rpm-fail": return "Fan stalled or RPM unavailable";
+        case "gpu-fail": return "GPU sensor unavailable · check cooling";
+        case "write-fail": return "Fan controller error · check cooling";
         case "max": return "Vortex in control · max";
         case "emergency": return "protection triggered · 100 %";
         case "hold": return "sensor read failed · holding speed";

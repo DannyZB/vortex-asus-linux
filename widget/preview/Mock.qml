@@ -6,6 +6,7 @@ QtObject {
     property string mode: "manual"
     property string control: "manual"
     property bool onAC: false
+    property int nvmeFloor: 0
     property int percent: 35
     property int manualPercent: 35
     property real cpuTemp: 61
