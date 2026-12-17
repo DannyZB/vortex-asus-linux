@@ -86,90 +86,152 @@ cleanup() {
 }
 trap cleanup TERM INT
 
-if (( ${#SENSORS[@]} == 0 )); then
+# On the MV the controller's normal curve uses a board sensor. The drive
+# composite and its SMART temperature alarm must remain independent of it.
+monitor_nvme=0
+if read -r board 2>/dev/null </sys/class/dmi/id/board_name && [[ $board == N6506MV ]]; then
+    monitor_nvme=1
+fi
+if (( !monitor_nvme && !${#SENSORS[@]} )); then
     log "ERROR: thermal-guard found no supported temperature sensors"
     exit 1
 fi
 
-state=cool
-missing=0
-log "thermal-guard: monitoring ${#SENSORS[@]} sensors (${SENSOR_NAMES[*]}), ${#FANS[@]} ACPI fan objects, ${#PROCS[@]} processor cooling devices; power profile managed externally"
+# Separate hysteresis for CPU and storage. A missing source must neither
+# release its own demand nor block a higher request from the other source.
+levels=(cool warm hot critical)
+update_level() {
+    local -n demand=$1
+    local mc=$2 warm=$3 clear=$4 critical=$5
+    if (( mc >= critical || (demand == 3 && mc >= 75000) )); then
+        demand=3
+    elif (( mc >= 75000 || (demand >= 2 && mc >= 70000) )); then
+        demand=2
+    elif (( mc >= warm || (demand && mc >= clear) )); then
+        demand=1
+    else
+        demand=0
+    fi
+}
 
-while true; do
-    max=0
-    max_name=unknown
+cpu_level=0 cpu_missing=0
+sample_cpu() {
+    local i v max=0 name=unknown
     for i in "${!SENSORS[@]}"; do
-        v=$(cat "${SENSORS[$i]}" 2>/dev/null) || continue
-        [[ "$v" =~ ^[0-9]+$ ]] || continue
+        read -r v 2>/dev/null <"${SENSORS[$i]}" || continue
+        [[ $v =~ ^[0-9]{1,6}$ ]] || continue
         if (( 10#$v > max )); then
             max=$((10#$v))
-            max_name=${SENSOR_NAMES[$i]}
+            name=${SENSOR_NAMES[$i]}
         fi
     done
-    # Missing readings are not a cooldown. Keep requests until a CPU-area sensor recovers.
     if (( max == 0 )); then
-        (( missing )) || log "WARNING: temperature samples unavailable, holding $state requests"
-        missing=1
-        [[ $state == critical ]] && disable_turbo
-        sleep 2
-        continue
+        (( cpu_missing )) || log "WARNING: CPU temperature samples unavailable, holding ${levels[cpu_level]} requests"
+        cpu_missing=1
+        cpu_reading=unavailable
+        return
     fi
-    if (( missing )); then
-        log "thermal-guard: temperature readings recovered"
-        missing=0
+    (( cpu_missing )) && log "thermal-guard: CPU temperature readings recovered"
+    cpu_missing=0
+    cpu_reading="$((max / 1000))C ($name)"
+    update_level cpu_level "$max" 65000 55000 85000
+}
+
+ssd_level=0 ssd_missing=0 expected=1 alarm=0
+sample_nvme() {
+    local dev dir transport name value bit found=0 good=0 max=0 next=0 alarm_unknown=0
+    alarm=0
+    # Re-enumerate only NVMe controllers. Never read GPU hwmon attributes.
+    for dev in /sys/class/nvme/nvme[0-9]*; do
+        read -r transport 2>/dev/null <"$dev/transport" && [[ $transport == pcie ]] || continue
+        (( ++found ))
+        for dir in "$dev"/hwmon[0-9]*; do
+            read -r name 2>/dev/null <"$dir/name" && [[ $name == nvme ]] || continue
+            # temp1 alone is composite. temp2 may be 20+ C higher.
+            if read -r bit 2>/dev/null <"$dir/temp1_alarm" && [[ $bit =~ ^[01]$ ]]; then
+                (( bit )) && alarm=1
+            else
+                alarm_unknown=1
+            fi
+            read -r value 2>/dev/null <"$dir/temp1_input" || continue
+            [[ $value =~ ^[0-9]{1,6}$ ]] && (( 10#$value > 0 )) || continue
+            (( ++good ))
+            (( 10#$value > max )) && max=$((10#$value))
+            break
+        done
+    done
+    (( found > expected )) && expected=$found
+    ssd_reading=unavailable
+    if (( max )); then
+        ssd_reading="${max}mC"
+        next=$ssd_level
+        update_level next "$max" 70000 65000 80000
     fi
-    c=$((max / 1000))
-
-    # A rapid spike must not spend multiple polling cycles walking through
-    # cool -> warm -> hot before the emergency cap is applied.
-    if [[ $c -ge 85 && "$state" != critical ]]; then
-        set_fans 1
-        set_proc 3
-        disable_turbo
-        state=critical
-        log "CRITICAL: ${c}C (${max_name}) - $fan_action, requesting turbo off and processor state=3"
-        sleep 2
-        continue
+    if (( old_alarm == 1 && (alarm_unknown || good < expected) )); then
+        # A missing alarm bit cannot prove an earlier alarm cleared.
+        alarm=1
     fi
-
-    if [[ $state == critical && $c -ge 75 ]]; then
-        disable_turbo
+    (( alarm )) && next=3
+    if (( good < expected )); then
+        (( ssd_missing )) || log "<4>WARNING: NVMe composite readings incomplete ($good/$expected), holding protection"
+        ssd_missing=1
+        (( next < ssd_level )) && next=$ssd_level
+    else
+        (( ssd_missing )) && log "thermal-guard: NVMe composite readings recovered"
+        ssd_missing=0
     fi
+    ssd_level=$next
+}
 
-    case "$state" in
-        cool)
-            if [[ $c -ge 65 ]]; then
-                set_fans 1
-                state=warm
-                log "warm: ${c}C (${max_name}) - $fan_action"
-            fi
-            ;;
-        warm)
-            if [[ $c -ge 75 ]]; then
-                set_fans 1; set_proc 1
-                state=hot
-                log "hot: ${c}C (${max_name}) - $fan_action, processor request=1"
-            elif [[ $c -lt 55 ]]; then
-                set_fans 0; set_proc 0
-                state=cool
-                log "cool: ${c}C (${max_name}) - $fan_action, processor request=0"
-            fi
-            ;;
-        hot)
-            if [[ $c -lt 70 ]]; then
-                set_fans 1; set_proc 0
-                state=warm
-                log "warm: ${c}C (${max_name}) - $fan_action, processor request=0"
-            fi
-            ;;
-        critical)
-            if [[ $c -lt 75 ]]; then
-                set_fans 1; set_proc 1
-                state=hot
-                log "hot: ${c}C (${max_name}) - $fan_action, processor request=1"
-            fi
-            ;;
-    esac
+# Tachs are read-only. Report actual speeds, even when the module is present
+# but no daemon can drive the fans. Never touch the manual-control interface.
+read_tachs() {
+    local path
+    tach="RPM unavailable"
+    for path in /sys/devices/platform/vortex_ec/hwmon/hwmon[0-9]*; do
+        local first second
+        if read -r first 2>/dev/null <"$path/fan1_input" &&
+           read -r second 2>/dev/null <"$path/fan2_input" &&
+           [[ $first =~ ^[0-9]+$ && $second =~ ^[0-9]+$ ]]; then
+            tach="RPM $first/$second"
+            break
+        fi
+    done
+}
 
+state=cool
+fan_action="no fan request"
+ssd_reading=disabled
+log "thermal-guard: monitoring ${#SENSORS[@]} CPU-area sensors (${SENSOR_NAMES[*]}), NVMe=$monitor_nvme, ${#FANS[@]} ACPI fan objects, ${#PROCS[@]} processor cooling devices"
+
+while true; do
+    old_ssd=$ssd_level old_alarm=$alarm
+    sample_cpu
+    (( monitor_nvme )) && sample_nvme
+    level=$(( cpu_level > ssd_level ? cpu_level : ssd_level ))
+    (( level == 3 )) && disable_turbo
+    if [[ $state != "${levels[level]}" ]]; then
+        previous=$state
+        state=${levels[level]}
+        set_fans "$((level > 0))"
+        case "$state" in
+            critical) request=3 ;;
+            hot) request=1 ;;
+            *) request=0 ;;
+        esac
+        if (( request )) || [[ $previous == hot || $previous == critical ]]; then
+            set_proc "$request"
+        fi
+        log "$state: CPU $cpu_reading, NVMe $ssd_reading - $fan_action, processor request=$request"
+    fi
+    if (( old_ssd != ssd_level || old_alarm != alarm )); then
+        read_tachs
+        detail="NVMe ${levels[ssd_level]}: composite=$ssd_reading alarm=$alarm, $tach, $fan_action"
+        case $ssd_level in
+            3) log "<2>$detail. Stop heavy I/O and check cooling now." ;;
+            2) log "<4>$detail. Reduce disk load." ;;
+            *) log "$detail" ;;
+        esac
+    fi
     sleep 2
 done

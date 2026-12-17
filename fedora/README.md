@@ -34,7 +34,19 @@ cat /sys/bus/pci/devices/0000:01:00.0/power/{runtime_status,runtime_active_time}
 
 ## Existing thermal guard
 
-The optional [thermal guard](thermal-guard) monitors CPU-area sensors on this MV. Vortex does not install it. The guard skips ACPI fan requests while the `vortex_ec` driver is present, even when `vortexd` is stopped. Its log records this decision. Check `vortex status` and the RPM readings to confirm fan response. The guard holds its previous requests if all temperature readings disappear. It requests processor cooling when hot and can disable CPU turbo at the critical threshold. It never enables turbo.
+The optional [thermal guard](thermal-guard) is separate from Vortex. Vortex does not install it. On the N6506MV the guard samples the hottest local PCIe NVMe composite and the drive’s SMART temperature alarm alongside CPU-area sensors. It reads neither the drive’s internal sensor 1 nor NVIDIA temperature. Each source keeps its own state. The higher request wins, and losing an expected reading cannot reduce that source’s request.
+
+| MV drive condition | Action in the existing guard | Release below |
+| --- | --- | --- |
+| 70°C | Request ACPI fan cooling if available | 65°C |
+| 75°C | Also request processor cooling state 1 | 70°C |
+| 80°C or drive temperature alarm | Request processor cooling state 3 and disable CPU turbo | 75°C with alarm clear |
+
+These are software thresholds for this laptop, chosen to act ahead of its 83.85°C drive warning. The guard never enables turbo. Other boards retain CPU-area monitoring without the MV storage policy.
+
+The guard skips ACPI fan writes whenever `vortex_ec` is present, including when `vortexd` is stopped. Storage transitions include measured RPM when readable. A processor cooling request can reduce system heat, but cannot limit storage traffic or guarantee a fan response. Stop heavy disk work on a warning. Save work and shut down if the alarm persists or temperatures keep rising.
+
+For an existing guard installation, confirm the service path with `systemctl cat thermal-guard`. Preserve the installed script before replacing it, keep it root-owned and executable, and check `journalctl -b -u thermal-guard` after activation. The service loads changes on restart. Revert by restoring the saved script and restarting the same service.
 
 ## Files and activation
 
