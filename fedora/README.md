@@ -5,10 +5,10 @@ Use the usual **Power Mode** submenu. GNOME asks `tuned-ppd` for a profile. Tune
 | Selection | TuneD on AC | TuneD on battery | Intel preference on AC / battery | Turbo requested |
 |---|---|---|---|---|
 | Power Saver | powersave | powersave | power / power | off |
-| Balanced | balanced | balanced-battery | balance_performance / balance_power | on |
-| Performance | throughput-performance | throughput-performance | performance / performance | on |
+| Balanced | balanced | balanced-battery | balance_performance / balance_power | off |
+| Performance | throughput-performance | throughput-performance | performance / performance | off |
 
-The Performance override uses the dynamic Intel P-state governor named `powersave` with performance preference and an 8–100% range. It preserves a 1 MiB read-ahead setting and disables the server profile’s VM and sysctl overrides. These are choices for this Intel HWP machine. Inspect the files before adopting them elsewhere. CPU boost remains subject to firmware, electrical and thermal limits.
+The Performance override uses the dynamic Intel P-state governor named `powersave` with performance preference and an 8–100% range. It preserves a 1 MiB read-ahead setting and disables the server profile’s VM and sysctl overrides. These are choices for this Intel HWP machine. Inspect the files before adopting them elsewhere. Install all four profile overrides to keep CPU turbo off. The Fedora `balanced-battery` profile on this machine explicitly enables boost after including `balanced`, so it needs its own override. The two-minute Vortex boost changes fan speed only.
 
 ## Why profiles could jump back
 
@@ -34,7 +34,7 @@ cat /sys/bus/pci/devices/0000:01:00.0/power/{runtime_status,runtime_active_time}
 
 ## Existing thermal guard
 
-The [thermal guard](thermal-guard) is the existing local CPU protection script from the test MV. It is included for comparison and is not installed by Vortex. The script leaves fan requests to Vortex while the driver is present, requests processor cooling when hot and releases only a turbo cap it applied, subject to the active TuneD profile. Its thresholds, thermal zone names and Intel P-state controls are specific to that setup. Vortex does not require this script or a second fan service.
+The optional [thermal guard](thermal-guard) monitors CPU-area sensors on this MV. Vortex does not install it. The guard skips ACPI fan requests while the `vortex_ec` driver is present, even when `vortexd` is stopped. Its log records this decision. Check `vortex status` and the RPM readings to confirm fan response. The guard holds its previous requests if all temperature readings disappear. It requests processor cooling when hot and can disable CPU turbo at the critical threshold. It never enables turbo.
 
 ## Files and activation
 

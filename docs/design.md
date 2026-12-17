@@ -24,7 +24,7 @@ The supplied [N6506MV configuration](../fedora/n6506mv.conf) uses the following 
 
 | Sensor or curve | Points | Hysteresis |
 |---|---|---|
-| SSD minimum | 45→25%, 50→35%, 55→45%, 60→60%, 65→72%, 70→85%, 75→100% | 2°C |
+| SSD minimum | 45→25%, 50→35%, 55→45%, 60→70%, 65→85%, 70→100% | 2°C |
 | Silent | 45→25%, 55→32%, 65→44%, 75→62%, 82→80%, 88→100% | 3°C |
 | Balanced | 40→30%, 55→42%, 65→54%, 75→72%, 82→90%, 86→100% | 3°C |
 | Gaming | 40→40%, 55→55%, 68→72%, 78→90%, 85→100% | 3°C |
@@ -39,7 +39,7 @@ The [generic defaults](../daemon/vortexd.conf) have later CPU thresholds, includ
 
 ## Faults
 
-* The MV configuration requests 100% at CPU ≥90°C or active GPU ≥85°C. Built-in emergency limits are 95°C and 90°C. The SSD curve reaches 100% by 75°C. These are cooling choices, independent of the drive’s own throttling settings.
+* The MV configuration requests 100% at CPU ≥90°C or active GPU ≥85°C. Built-in emergency limits are 95°C and 90°C. The supplied MV SSD curve reaches 100% at 70°C. The generic curve reaches 100% at 75°C. These are cooling choices, independent of the drive’s own throttling settings.
 * With a usable CPU sensor, missing NVMe or active GPU temperature requests 100%. A speed below 400 RPM or lost feedback on either fan for five seconds at a previous request of at least 20% also requests full cooling.
 * A transient CPU read failure holds the last speed, allowing a higher SSD minimum. No initial CPU reading or three consecutive failed reads cause a request for firmware control. The kernel also makes its own CPU and heartbeat checks.
 * Failed writes attempt to release both fans. An error while releasing can leave their state unknown. Check [recovery](recovery.md). The service has a systemd watchdog, restarts on failure and runs with restricted devices, file writes, capabilities and system calls.

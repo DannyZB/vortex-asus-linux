@@ -53,45 +53,35 @@ set_cooling_state() {
 }
 
 set_fans() {
-    # Vortex owns both physical fans. Preserve the old ACPI request as a fallback.
-    [[ -d /sys/devices/platform/vortex_ec ]] || set_cooling_state fan-object "$1" "${FANS[@]}"
+    # Presence only excludes a second writer. It says nothing about daemon health or RPM.
+    if [[ -d /sys/devices/platform/vortex_ec ]]; then
+        fan_action="ACPI fans skipped (vortex_ec present)"
+    elif (( ${#FANS[@]} == 0 )); then
+        fan_action="no ACPI fan objects"
+    else
+        fan_action="requesting ACPI fan state=$1"
+        set_cooling_state fan-object "$1" "${FANS[@]}"
+    fi
 }
 set_proc() { set_cooling_state processor-cooling "$1" "${PROCS[@]}"; }
 
-turbo_held=0
-set_turbo() {
-    local requested=$1 actual profile
-    if [[ $requested == 0 ]]; then
-        # Release only a cap this guard actually applied, respecting TuneD changes while hot.
-        (( turbo_held )) || return 0
-        turbo_held=0
-        profile=$(< /etc/tuned/active_profile) || return 0
-        case "$profile" in
-            balanced|balanced-battery|throughput-performance) ;;
-            *) return 0 ;;
-        esac
-    fi
+# All four local TuneD profiles keep turbo off. Never re-enable it on cooldown or exit.
+disable_turbo() {
+    local actual
     [[ -e "$NO_TURBO" ]] || return 0
-    [[ "$(cat "$NO_TURBO" 2>/dev/null)" == "$requested" ]] && return 0
-
-    if ! (printf '%s\n' "$requested" > "$NO_TURBO") 2>/dev/null; then
-        log "WARNING: failed to set no_turbo=$requested"
+    [[ "$(cat "$NO_TURBO" 2>/dev/null)" == 1 ]] && return 0
+    if ! (printf '1\n' > "$NO_TURBO") 2>/dev/null; then
+        log "WARNING: failed to set no_turbo=1"
         return 0
     fi
-
     actual=$(cat "$NO_TURBO" 2>/dev/null) || actual=unreadable
-    if [[ $requested == 1 && $actual == 1 ]]; then
-        turbo_held=1
-    fi
-    [[ "$actual" == "$requested" ]] || log "WARNING: no_turbo read-back mismatch requested=$requested actual=$actual"
+    [[ "$actual" == 1 ]] || log "WARNING: no_turbo read-back mismatch requested=1 actual=$actual"
 }
 
-# Restore on exit
 cleanup() {
-    log "thermal-guard: releasing cooling requests and any guard-owned turbo cap"
     set_fans 0
     set_proc 0
-    set_turbo 0
+    log "thermal-guard: exiting - $fan_action, processor request=0"
     exit 0
 }
 trap cleanup TERM INT
@@ -102,6 +92,7 @@ if (( ${#SENSORS[@]} == 0 )); then
 fi
 
 state=cool
+missing=0
 log "thermal-guard: monitoring ${#SENSORS[@]} sensors (${SENSOR_NAMES[*]}), ${#FANS[@]} ACPI fan objects, ${#PROCS[@]} processor cooling devices; power profile managed externally"
 
 while true; do
@@ -109,11 +100,24 @@ while true; do
     max_name=unknown
     for i in "${!SENSORS[@]}"; do
         v=$(cat "${SENSORS[$i]}" 2>/dev/null) || continue
-        if [[ "$v" -gt "$max" ]]; then
-            max=$v
+        [[ "$v" =~ ^[0-9]+$ ]] || continue
+        if (( 10#$v > max )); then
+            max=$((10#$v))
             max_name=${SENSOR_NAMES[$i]}
         fi
     done
+    # Missing readings are not a cooldown. Keep requests until a CPU-area sensor recovers.
+    if (( max == 0 )); then
+        (( missing )) || log "WARNING: temperature samples unavailable, holding $state requests"
+        missing=1
+        [[ $state == critical ]] && disable_turbo
+        sleep 2
+        continue
+    fi
+    if (( missing )); then
+        log "thermal-guard: temperature readings recovered"
+        missing=0
+    fi
     c=$((max / 1000))
 
     # A rapid spike must not spend multiple polling cycles walking through
@@ -121,15 +125,15 @@ while true; do
     if [[ $c -ge 85 && "$state" != critical ]]; then
         set_fans 1
         set_proc 3
-        set_turbo 1
+        disable_turbo
         state=critical
-        log "CRITICAL: ${c}C (${max_name}) - immediate turbo OFF + processor throttle3"
+        log "CRITICAL: ${c}C (${max_name}) - $fan_action, requesting turbo off and processor state=3"
         sleep 2
         continue
     fi
 
     if [[ $state == critical && $c -ge 75 ]]; then
-        set_turbo 1
+        disable_turbo
     fi
 
     case "$state" in
@@ -137,32 +141,32 @@ while true; do
             if [[ $c -ge 65 ]]; then
                 set_fans 1
                 state=warm
-                log "warm: ${c}C (${max_name}) - fan request on"
+                log "warm: ${c}C (${max_name}) - $fan_action"
             fi
             ;;
         warm)
             if [[ $c -ge 75 ]]; then
                 set_fans 1; set_proc 1
                 state=hot
-                log "hot: ${c}C (${max_name}) - fan request on + processor throttle1"
+                log "hot: ${c}C (${max_name}) - $fan_action, processor request=1"
             elif [[ $c -lt 55 ]]; then
                 set_fans 0; set_proc 0
                 state=cool
-                log "cool: ${c}C (${max_name}) - supplemental cooling requests off"
+                log "cool: ${c}C (${max_name}) - $fan_action, processor request=0"
             fi
             ;;
         hot)
             if [[ $c -lt 70 ]]; then
                 set_fans 1; set_proc 0
                 state=warm
-                log "warm: ${c}C (${max_name}) - processor throttle off; power profile unchanged"
+                log "warm: ${c}C (${max_name}) - $fan_action, processor request=0"
             fi
             ;;
         critical)
             if [[ $c -lt 75 ]]; then
-                set_fans 1; set_proc 1; set_turbo 0
+                set_fans 1; set_proc 1
                 state=hot
-                log "hot: ${c}C (${max_name}) - release guard turbo cap + processor throttle1"
+                log "hot: ${c}C (${max_name}) - $fan_action, processor request=1"
             fi
             ;;
     esac

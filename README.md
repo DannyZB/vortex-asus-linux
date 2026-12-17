@@ -35,11 +35,11 @@ Both boards check the fan protocol and manual flags, watch for missing fan feedb
 
 With desktop control enabled, the **Power Mode** submenu selects Power Saver, Balanced or Performance. The main GNOME 50 tile toggles between Balanced and the last other selection. Use its arrow for an exact choice. The service listens to the desktop and never writes a power profile.
 
-| GNOME | Vortex | SSD minimum at 60°C | 65°C | 70°C | 75°C |
+| GNOME | Vortex | SSD minimum at 55°C | 60°C | 65°C | 70°C |
 |---|---|---:|---:|---:|---:|
-| Power Saver | Silent | 60% | 72% | 85% | 100% |
-| Balanced | Balanced | 65% | 77% | 90% | 100% |
-| Performance | Gaming | 70% | 82% | 95% | 100% |
+| Power Saver | Silent | 45% | 70% | 85% | 100% |
+| Balanced | Balanced | 50% | 75% | 90% | 100% |
+| Performance | Gaming | 55% | 80% | 95% | 100% |
 
 These are rising-temperature values from the supplied curve. CPU, active GPU or recent heat can keep the fans faster. The percentage is a **command**. Check both RPM readings to confirm movement. The GPU-side fan cools the chassis even when the NVIDIA chip sleeps.
 
@@ -88,7 +88,7 @@ Verify that both speeds respond before relying on the service. Inspect `journalc
 
 The kernel requests firmware control after a missing heartbeat for 10 seconds, CPU temperature at or above 98°C, CPU sensor errors, EC failures, system sleep, shutdown or unload. It checks both mode flags and retries a failed release. An unresponsive controller can still prevent a handoff. See [recovery](docs/recovery.md).
 
-The MV configuration requests full speed at 90°C CPU, 85°C active GPU or 75°C SSD composite. Missing expected SSD readings, an unreadable active GPU or sustained lost fan feedback also trigger a full-speed request when the CPU sensor is usable. No SSD power or thermal-management settings are written. See [design](docs/design.md) for the decision order and [hardware](docs/hardware.md) for the measured results.
+The MV configuration requests full speed at 90°C CPU, 85°C active GPU or 70°C SSD composite. Missing expected SSD readings, an unreadable active GPU or sustained lost fan feedback also trigger a full-speed request when the CPU sensor is usable. No SSD power or thermal-management settings are written. See [design](docs/design.md) for the decision order and [hardware](docs/hardware.md) for the measured results.
 
 [DKMS](https://github.com/dkms-project/dkms/blob/main/dkms.8.in) has `AUTOINSTALL="yes"`. The Fedora kernel-install hook attempts a rebuild, and `vortexd` starts after the boot-time DKMS service when present. Check each new kernel before depending on it. New kernel APIs, missing headers or signing problems can break a build. A BIOS or EC version change intentionally blocks loading. New GNOME major versions need separate extension compatibility testing.
 
