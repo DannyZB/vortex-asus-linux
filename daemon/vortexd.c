@@ -32,7 +32,7 @@
 #define POLKIT_ACTION	"org.vortex.fan.control"
 #define CONF_PATH	"/etc/vortex/vortexd.conf"
 #define STATE_PATH	"/var/lib/vortex/state"
-#define HW_ERROR_LIMIT	5
+#define HW_RETRY_MS	2000
 #define BOOST_MS	120000
 #define PPD_IFACE	"org.freedesktop.UPower.PowerProfiles"
 #define PPD_PATH	"/org/freedesktop/UPower/PowerProfiles"
@@ -54,10 +54,9 @@ struct daemon {
 
 	bool on_ac;
 	bool paused;			/* between PrepareForSleep(true) and (false) */
-	bool released;			/* fans handed back to the EC */
-	int pct;			/* last output, -1 = EC auto */
+	int pct;			/* last successful manual output or VX_OUT_AUTO */
 	enum vx_reason reason;
-	int hw_errors;
+	uint64_t retry_ms;		/* monotonic deadline after an I/O failure */
 
 	bool cpu_ok, gpu_ok, gpu_active;
 	int cpu_mc, gpu_mc, nvme_mc;
@@ -164,7 +163,7 @@ static const char *control_id(struct daemon *d)
 {
 	if (d->paused)
 		return "paused";
-	if (d->hw_errors)
+	if (d->retry_ms || d->hw.control == HW_UNVERIFIED)
 		return "write-fail";
 	if (d->pct < 0)
 		return "ec-auto";
@@ -282,31 +281,32 @@ static void tick(struct daemon *d)
 	d->gpu_mc = in.gpu_mc;
 	d->reason = d->st.reason;
 
-	if (pct == VX_OUT_AUTO) {
-		if (!d->released) {
-			ret = hw_release(&d->hw);
-			vlog(LOG_ERR, "CPU sensor unavailable, requesting EC control (ret %d)", ret);
-			d->released = !ret;
-			d->hw_errors = ret ? 1 : 0;
-		}
-		d->pct = -1;
-	} else {
-		ret = hw_set_pwm(&d->hw, vx_pct_to_pwm(pct));
+	/* A failed transaction can itself take several seconds. Back off from
+	 * completion and return to the event loop between recovery attempts.
+	 * Never restart into another manual request after a failed release. */
+	if (in.now_ms >= d->retry_ms) {
+		enum hw_control previous = d->hw.control;
+
+		if (d->retry_ms && previous == HW_UNVERIFIED)
+			pct = VX_OUT_AUTO; /* release only, recompute demand next tick */
+		ret = hw_apply(&d->hw, pct);
 		if (ret) {
-			/* A partial write or a kernel temperature veto is not a successful setting. */
-			d->pct = -1;
-			d->released = !hw_release(&d->hw);
-			d->hw_errors++;
-			vlog(LOG_WARN, "PWM write: %s (%d/%d)", strerror(-ret), d->hw_errors, HW_ERROR_LIMIT);
+			d->pct = VX_OUT_AUTO;
 			if (ret == -ENOENT || ret == -ENODEV)
 				hw_discover(&d->hw);
-			if (ret != -EBUSY && d->hw_errors >= HW_ERROR_LIMIT) {
-				vlog(LOG_ERR, "vortex_ec module not responding; exiting (systemd will restart the service)");
-				sd_event_exit(d->ev, EXIT_FAILURE);
+			if (!d->retry_ms || d->hw.control != previous) {
+				bool verified = d->hw.control == HW_FIRMWARE;
+
+				vlog(LOG_ERR, "fan control: %s, firmware handoff %s", strerror(-ret),
+				     verified ? "verified" : "unconfirmed");
+				sd_notify(0, verified ? "STATUS=Fan write failed, firmware control verified" :
+					  "STATUS=Fan control failed, firmware handoff unconfirmed");
 			}
+			d->retry_ms = now_ms() + HW_RETRY_MS;
 		} else {
-			d->hw_errors = 0;
-			d->released = false;
+			if (d->retry_ms || previous != d->hw.control)
+				sd_notify(0, pct == VX_OUT_AUTO ? "STATUS=Firmware control verified" : "STATUS=Fan control running");
+			d->retry_ms = 0;
 			d->pct = pct;
 		}
 	}
@@ -332,7 +332,12 @@ static void tick(struct daemon *d)
 		d->rpm_gpu = -1;
 
 	if (d->reason != old_reason || strcmp(old_control, control_id(d))) {
-		if (d->reason == VX_R_RPM_FAIL)
+		if (d->retry_ms)
+			vlog(LOG_ERR, "control: write-fail, no confirmed fan duty");
+		else if (d->pct == VX_OUT_AUTO)
+			vlog(d->reason == VX_R_SENSOR_FAIL ? LOG_ERR : LOG_INFO, "control: ec-auto%s",
+			     d->reason == VX_R_SENSOR_FAIL ? ", CPU sensor unavailable" : "");
+		else if (d->reason == VX_R_RPM_FAIL)
 			vlog(LOG_ERR, "fan stalled or tachometer unavailable (%d, %d RPM), requesting full cooling",
 			     d->rpm_cpu, d->rpm_gpu);
 		else if (d->reason == VX_R_GPU_FAIL)
@@ -563,7 +568,6 @@ static int on_sleep(sd_bus_message *m, void *ud, sd_bus_error *error)
 		emit(d, "Control");
 	} else {
 		d->paused = false;
-		d->released = true;
 		hw_discover(&d->hw);
 		refresh_profile(NULL, d, NULL);
 		d->st.started = false;	/* first tick after sleep: no huge dt */
@@ -648,7 +652,6 @@ int main(int argc, char **argv)
 	d.on_ac = hw_on_ac(&d.hw);
 	d.st.mode = power_mode(&d, d.on_ac);
 	d.pct = -1;
-	d.released = true;
 
 	sigemptyset(&ss);
 	sigaddset(&ss, SIGTERM);
@@ -694,13 +697,19 @@ int main(int argc, char **argv)
 	sd_event_set_watchdog(d.ev, true);	/* systemd watchdog ping (WatchdogSec) from the event loop */
 
 	vlog(LOG_INFO, "started: %s, mode \"%s\"", d.on_ac ? "on AC" : "on battery", vx_mode_name(d.st.mode));
-	sd_notify(0, "READY=1\nSTATUS=running");
+	sd_notify(0, "READY=1\nSTATUS=Checking fan control");
 
 	r = sd_event_loop(d.ev);
 	exit_code = r < 0 ? 1 : r;
 	sd_notify(0, "STOPPING=1");
 	r = hw_release(&d.hw);
-	vlog(LOG_INFO, "stopping: fans handed back to the EC (ret %d)", r);
+	if (r) {
+		vlog(LOG_ERR, "stopping: firmware handoff unconfirmed (%s)", strerror(-r));
+		sd_notify(0, "STATUS=Stopped with firmware handoff unconfirmed");
+		exit_code = EXIT_FAILURE;
+	} else if (!d.hw.dry_run) {
+		vlog(LOG_INFO, "stopping: firmware control verified for both fans");
+	}
 	sd_bus_slot_unref(d.profile_query);
 	sd_bus_flush_close_unref(d.bus);
 	sd_event_unref(d.ev);
@@ -708,7 +717,8 @@ int main(int argc, char **argv)
 
 fail:
 	vlog(LOG_ERR, "startup: %s", strerror(-r));
-	hw_release(&d.hw);
+	if (hw_release(&d.hw))
+		vlog(LOG_ERR, "startup failed with firmware handoff unconfirmed");
 	sd_bus_slot_unref(d.profile_query);
 	sd_bus_flush_close_unref(d.bus);
 	sd_event_unref(d.ev);

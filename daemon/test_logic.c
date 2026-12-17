@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Unit tests for vortexd logic and config, no hardware. make test (ASan + UBSan). */
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "config.h"
+#include "hw.h"
 #include "logic.h"
 
 static int failures, checks;
@@ -459,8 +464,82 @@ static void test_board_defaults(void)
 	CHECK(c.nvme_enabled, "missing DMI cannot disable SSD protection");
 }
 
+/* A private, ordinary directory stands in for the driver's sysfs files.
+ * No device discovery, real fan writes or privileges. */
+static void put_attr(const char *name, const char *value)
+{
+	FILE *f = fopen(name, "w");
+
+	if (!f || fputs(value, f) < 0 || fclose(f)) {
+		perror(name);
+		exit(EXIT_FAILURE);
+	}
+}
+
+static int attr_value(const char *name)
+{
+	FILE *f = fopen(name, "r");
+	int n = -1;
+
+	if (!f || fscanf(f, "%d", &n) != 1 || fclose(f)) {
+		perror(name);
+		exit(EXIT_FAILURE);
+	}
+	return n;
+}
+
+static void test_controller_handoff(void)
+{
+	struct hw h = { .hwmon = "." };
+	char dir[] = "vortex-hwmon-XXXXXX";
+	int i;
+
+	if (!mkdtemp(dir) || chdir(dir) || mkdir("device", 0700)) {
+		perror("hwmon fixture");
+		exit(EXIT_FAILURE);
+	}
+	put_attr("pwm1", "0");
+	put_attr("pwm2", "0");
+	put_attr("pwm1_enable", "2");
+	put_attr("pwm2_enable", "2");
+	CHECK(hw_apply(&h, 80) == -ENOENT && h.control == HW_UNVERIFIED, "missing flags before first manual write");
+	put_attr("device/ec_manual", "cpu=0 gpu=-110\n");
+	for (i = 0; i < 6; i++)
+		CHECK(hw_apply(&h, 80) == -EIO && h.control == HW_UNVERIFIED, "controller timed out on try %d", i);
+	CHECK(attr_value("pwm1") == 0 && attr_value("pwm2") == 0, "no duty write while ownership is unknown");
+	put_attr("device/ec_manual", "cpu=0 gpu=0\n");
+	CHECK(!hw_apply(&h, 80) && h.control == HW_MANUAL, "verified controller permits demand");
+	CHECK(attr_value("pwm1") == 204 && attr_value("pwm2") == 204 &&
+	      attr_value("pwm1_enable") == 1 && attr_value("pwm2_enable") == 1, "both fans enabled");
+
+	/* Second fan fails after the first write. The local enable files
+	 * accept auto, but one real flag still says manual. */
+	CHECK(unlink("pwm2") == 0, "simulate partial write");
+	put_attr("device/ec_manual", "cpu=1 gpu=0\n");
+	CHECK(hw_apply(&h, 100) == -ENOENT && h.control == HW_UNVERIFIED, "partial application lost control");
+	CHECK(attr_value("pwm1") == 255 && attr_value("pwm1_enable") == 2 && attr_value("pwm2_enable") == 2,
+	      "release requested for both channels");
+	put_attr("pwm2", "0");
+	put_attr("device/ec_manual", "cpu=0 gpu=1\n");
+	CHECK(hw_apply(&h, 60) == -EIO && attr_value("pwm1") == 255 && attr_value("pwm2") == 0,
+	      "no re-enable on one manual flag");
+	put_attr("device/ec_manual", "cpu=0\n");
+	CHECK(hw_apply(&h, VX_OUT_AUTO) == -EIO && h.control == HW_UNVERIFIED, "truncated readback");
+	put_attr("device/ec_manual", "cpu=0 gpu=0\n");
+	CHECK(!hw_apply(&h, VX_OUT_AUTO) && h.control == HW_FIRMWARE, "firmware control verified");
+	CHECK(!hw_apply(&h, 60) && attr_value("pwm1") == 153 && attr_value("pwm2") == 153, "fresh duty after recovery");
+	CHECK(!hw_apply(&h, VX_OUT_AUTO) && h.control == HW_FIRMWARE, "CPU sensor loss returns to auto");
+	CHECK(unlink("pwm1_enable") == 0, "simulate missing first channel");
+	put_attr("pwm2_enable", "1");
+	CHECK(hw_release(&h) == -ENOENT && h.control == HW_UNVERIFIED && attr_value("pwm2_enable") == 2,
+	      "still release second fan if the first fails");
+	CHECK(!unlink("pwm1") && !unlink("pwm2") && !unlink("pwm2_enable") && !unlink("device/ec_manual") &&
+	      !rmdir("device") && !chdir("..") && !rmdir(dir), "clean up hwmon fixture");
+}
+
 int main(void)
 {
+	test_controller_handoff();
 	test_board_defaults();
 	test_curve();
 	test_quiet_start_stop();

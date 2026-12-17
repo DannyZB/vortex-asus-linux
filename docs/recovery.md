@@ -19,7 +19,13 @@ Both flags should be zero. `cpu=0 gpu=0` confirms firmware control. The firmware
 
 If a flag stays set or cannot be read, avoid further manual writes. Check `journalctl -kb -g vortex_ec` for release errors. If temperatures permit and no other fan controller is running, unloading with `sudo modprobe -r vortex_ec` makes a further release attempt. A failed handoff can leave the EC in manual mode. A successful unload alone cannot confirm the EC accepted the change.
 
+If fan writes time out, check `journalctl -b -u vortexd` and `journalctl -kb -g vortex_ec`. A running daemon alone cannot confirm control. On earlier versions, a nonzero return value on a “fans handed back” line means the request failed. The driver initializes its log field to 238 before reading the EC. With a negative return code that value means unknown.
+
 ## Automatic protections
+
+At startup, after resume and after an uncertain handoff, the daemon requests firmware mode and checks both `ec_manual` flags before applying a manual demand. On a partial write it immediately requests firmware mode for both fans. It keeps sensor reporting available between attempts and waits at least two seconds after a failure. If handoff is still unconfirmed, the next attempt only requests firmware control. After confirmation, the next control cycle uses current temperatures. Repeated controller errors no longer trigger a daemon exit every five attempts.
+
+This behavior requires the Vortex driver with the `ec_manual` attribute. It cannot repair an unresponsive controller.
 
 The module requests firmware control and checks both flags on heartbeat loss, CPU thermal trip or read error, detected EC write or verification failure, sleep, unload or orderly shutdown. A failed release is retried. If the controller is unresponsive, recovery is not guaranteed. The next load checks for a previously latched manual flag. A forced shutdown may leave the EC powered from the battery.
 

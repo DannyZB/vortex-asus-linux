@@ -25,8 +25,8 @@ vortexd: $(DAEMON_SRC) logic.h config.h hw.h
 vortex: vortex.c
 	$(CC) $(CFLAGS) $(HARDEN) vortex.c -o $@ $(LDHARDEN) $(SD_LIBS)
 
-test_logic: test_logic.c logic.c config.c logic.h config.h
-	$(CC) -std=c11 -D_GNU_SOURCE $(WARN) $(SAN) test_logic.c logic.c config.c -o $@
+test_logic: test_logic.c logic.c config.c hw.c logic.h config.h hw.h
+	$(CC) -std=c11 -D_GNU_SOURCE $(WARN) $(SAN) test_logic.c logic.c config.c hw.c -o $@
 
 test: test_logic
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 ./test_logic

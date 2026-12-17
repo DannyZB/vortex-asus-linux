@@ -116,6 +116,7 @@ int hw_discover(struct hw *h)
 	char dir[HW_PATH_MAX], real[PATH_MAX];
 	int ret = 0;
 
+	h->control = HW_UNVERIFIED;
 	h->hwmon[0] = h->cpu_temp[0] = h->gpu_temp[0] = h->ac[0] = '\0';
 	/* Only an identified MJ may use the original policy without an SSD minimum. */
 	h->board = VX_BOARD_UNKNOWN;
@@ -259,7 +260,7 @@ static int write_attr(struct hw *h, const char *attr, const char *val)
 	return write_str(path, val);
 }
 
-int hw_set_pwm(struct hw *h, int pwm)
+static int set_pwm(struct hw *h, int pwm)
 {
 	char val[8], path[HW_PATH_MAX + 32], attr[32];
 	long en;
@@ -291,8 +292,48 @@ int hw_set_pwm(struct hw *h, int pwm)
 
 int hw_release(struct hw *h)
 {
-	int r1 = write_attr(h, "pwm1_enable", "2");
-	int r2 = write_attr(h, "pwm2_enable", "2");
+	char path[HW_PATH_MAX + 32], flags[64];
+	int r1, r2, ret;
 
-	return r1 ? r1 : r2;
+	h->control = HW_UNVERIFIED;
+	r1 = write_attr(h, "pwm1_enable", "2");
+	r2 = write_attr(h, "pwm2_enable", "2");
+	if (r1 || r2)
+		return r1 ? r1 : r2;
+	/* The module clears its cached enables even if the EC timed out.
+	 * Only the platform attribute reads both flags from the controller. */
+	if (!h->dry_run) {
+		snprintf(path, sizeof(path), "%s/device/ec_manual", h->hwmon);
+		ret = read_str(path, flags, sizeof(flags));
+		if (ret)
+			return ret;
+		if (strcmp(flags, "cpu=0 gpu=0"))
+			return -EIO;
+	}
+	h->control = HW_FIRMWARE;
+	return 0;
+}
+
+int hw_apply(struct hw *h, int pct)
+{
+	int ret;
+
+	if (pct == VX_OUT_AUTO)
+		return h->control == HW_FIRMWARE ? 0 : hw_release(h);
+	if (pct < 0 || pct > 100)
+		return -EINVAL;
+	/* Also covers startup, resume and rediscovery after a module reload. */
+	if (h->control == HW_UNVERIFIED) {
+		ret = hw_release(h);
+		if (ret)
+			return ret;
+	}
+	ret = set_pwm(h, vx_pct_to_pwm(pct));
+	if (ret) {
+		/* A partial write may already have enabled the first fan. */
+		hw_release(h);
+		return ret;
+	}
+	h->control = HW_MANUAL;
+	return 0;
 }
