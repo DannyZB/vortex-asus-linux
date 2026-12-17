@@ -488,6 +488,30 @@ static int attr_value(const char *name)
 	return n;
 }
 
+static void test_power_source(void)
+{
+	struct hw h = { .ac = "online" };
+	bool ac = true;
+
+	CHECK(!hw_read_ac(&h, &ac) && ac, "missing supply preserves startup policy");
+	put_attr("online", "0\n");
+	CHECK(hw_read_ac(&h, &ac) && !ac, "battery");
+	put_attr("online", "unknown\n");
+	CHECK(!hw_read_ac(&h, &ac) && !ac, "bad reading must not synthesize AC");
+	put_attr("online", "-110\n");
+	CHECK(!hw_read_ac(&h, &ac) && !ac, "negative error retains battery");
+	put_attr("online", "3\n");
+	CHECK(!hw_read_ac(&h, &ac) && !ac, "invalid supply state retains battery");
+	CHECK(!unlink("online") && !hw_read_ac(&h, &ac) && !ac, "lost node retains battery");
+	put_attr("online", "2\n");
+	CHECK(hw_read_ac(&h, &ac) && ac, "programmable supply");
+	put_attr("online", "0\n");
+	CHECK(hw_read_ac(&h, &ac) && !ac, "valid disconnect after a programmable supply");
+	put_attr("online", "1\n");
+	CHECK(hw_read_ac(&h, &ac) && ac, "fixed supply");
+	CHECK(!unlink("online") && !hw_read_ac(&h, &ac) && ac, "lost node retains AC");
+}
+
 static void test_controller_handoff(void)
 {
 	struct hw h = { .hwmon = "." };
@@ -498,6 +522,7 @@ static void test_controller_handoff(void)
 		perror("hwmon fixture");
 		exit(EXIT_FAILURE);
 	}
+	test_power_source();
 	put_attr("pwm1", "0");
 	put_attr("pwm2", "0");
 	put_attr("pwm1_enable", "2");

@@ -52,7 +52,9 @@ struct daemon {
 	const char *state_path;
 	bool user_bus;			/* tests: session bus, no polkit */
 
-	bool on_ac;
+	bool on_ac;			/* last valid source, AC policy before the first reading */
+	bool power_known;		/* valid on the latest tick */
+	bool power_seen;		/* any valid reading since startup */
 	bool paused;			/* between PrepareForSleep(true) and (false) */
 	int pct;			/* last successful manual output or VX_OUT_AUTO */
 	enum vx_reason reason;
@@ -237,12 +239,38 @@ static int refresh_profile(sd_bus_message *m, void *ud, sd_bus_error *error)
 	return 0;
 }
 
+static void update_power(struct daemon *d)
+{
+	bool was_ac = d->on_ac;
+	bool was_known = d->power_known;
+
+	d->power_known = hw_read_ac(&d->hw, &d->on_ac);
+	if (!d->power_known && was_known)
+		vlog(LOG_WARN, "power source unreadable, retaining the last confirmed source");
+	if (d->power_known && !was_known)
+		vlog(LOG_INFO, "power source detected: %s", d->on_ac ? "AC" : "battery");
+
+	if (was_ac != d->on_ac) {
+		/* The first reading establishes a baseline. Only a real transition
+		 * can cancel a selection made while the source was unknown. */
+		if (d->power_seen || !d->override) {
+			follow_profile(d);
+			d->st.ramp_up = true;
+		}
+		vlog(LOG_INFO, "power: %s → mode \"%s\"", d->on_ac ? "on AC" : "on battery", vx_mode_name(d->st.mode));
+		emit(d, "OnAC");
+	}
+	if (d->power_known)
+		d->power_seen = true;
+	if (was_known != d->power_known)
+		emit(d, "PowerSourceKnown");
+}
+
 static void tick(struct daemon *d)
 {
 	struct vx_input in = { 0 };
 	enum vx_reason old_reason = d->reason;
 	const char *old_control = control_id(d);
-	bool ac;
 	int pct, ret;
 
 	if (d->paused)
@@ -251,24 +279,15 @@ static void tick(struct daemon *d)
 	in.now_ms = now_ms();
 	if (d->boost_until_ms && in.now_ms >= d->boost_until_ms)
 		follow_profile(d);
-	ac = hw_on_ac(&d->hw);
-	if (ac != d->on_ac) {
-		/* Power source changed (also detected here after resume, if it changed during sleep):
-		 * switch to that source's mode; any user choice ends here. Rise smoothly as well. */
-		d->on_ac = ac;
-		follow_profile(d);
-		d->st.ramp_up = true;
-		vlog(LOG_INFO, "power: %s → mode \"%s\"", ac ? "on AC" : "on battery", vx_mode_name(d->st.mode));
-		emit(d, "OnAC");
-	}
+	update_power(d);
 
-	in.on_ac = ac;
+	in.on_ac = d->on_ac;
 	in.cpu_ok = hw_read_cpu(&d->hw, &in.cpu_mc);
 	in.nvme_status = d->cfg.nvme_enabled ? hw_read_nvme(&d->hw, &in.nvme_mc) : VX_NVME_ABSENT;
 	/* Check PCI runtime state only. The temperature comes from the EC. */
 	in.gpu_active = hw_gpu_active(&d->hw);
 	in.gpu_ok = in.gpu_active && hw_read_gpu(&d->hw, &in.gpu_mc);
-	in.profile_mode = power_mode(d, ac);
+	in.profile_mode = power_mode(d, d->on_ac);
 	in.rpm_fault = !d->hw.dry_run && d->pct >= 20 && (d->rpm_cpu < 400 || d->rpm_gpu < 400);
 
 	pct = vx_step(&d->st, &d->cfg, &in);
@@ -359,7 +378,7 @@ static int on_timer(sd_event_source *s, uint64_t usec, void *ud)
 
 	(void)usec;
 	tick(d);
-	sd_event_source_set_time_relative(s, (uint64_t)(d->on_ac ? d->cfg.interval_ac_ms : d->cfg.interval_bat_ms) * 1000);
+	sd_event_source_set_time_relative(s, (uint64_t)(d->on_ac || !d->power_known ? d->cfg.interval_ac_ms : d->cfg.interval_bat_ms) * 1000);
 	sd_event_source_set_enabled(s, SD_EVENT_ONESHOT);
 	return 0;
 }
@@ -501,6 +520,8 @@ static int p_get(sd_bus *bus, const char *path, const char *iface, const char *p
 		return sd_bus_message_append(reply, "u", (uint32_t)d->st.manual_pct);
 	if (!strcmp(prop, "OnAC"))
 		return sd_bus_message_append(reply, "b", d->on_ac);
+	if (!strcmp(prop, "PowerSourceKnown"))
+		return sd_bus_message_append(reply, "b", d->power_known);
 	if (!strcmp(prop, "Control"))
 		return sd_bus_message_append(reply, "s", control_id(d));
 	if (!strcmp(prop, "Percent"))
@@ -536,6 +557,7 @@ static const sd_bus_vtable vtable[] = {
 	PROP("NvmeFloor", "i", NOSIG),
 	PROP("ManualPercent", "u", SIG),
 	PROP("OnAC", "b", SIG),
+	PROP("PowerSourceKnown", "b", SIG),
 	PROP("Control", "s", SIG),
 	PROP("Percent", "i", NOSIG),
 	PROP("CpuTemp", "d", SIG),
@@ -571,9 +593,8 @@ static int on_sleep(sd_bus_message *m, void *ud, sd_bus_error *error)
 		hw_discover(&d->hw);
 		refresh_profile(NULL, d, NULL);
 		d->st.started = false;	/* first tick after sleep: no huge dt */
-		/* d->on_ac still holds the source from before sleep: tick() switches the mode only if it changed */
-		vlog(LOG_INFO, "resume: %s before sleep, %s now", d->on_ac ? "AC" : "battery",
-		     hw_on_ac(&d->hw) ? "AC" : "battery");
+		/* Sample power once in tick(), comparing against the last confirmed source. */
+		vlog(LOG_INFO, "resume: checking sensors");
 		tick(d);
 	}
 	return 0;
@@ -649,7 +670,11 @@ int main(int argc, char **argv)
 	     *d.hw.gpu_temp ? d.hw.gpu_temp : "—", *d.hw.rtx ? d.hw.rtx : "—", d.hw.dry_run ? " (dry-run)" : "");
 	config_load(&d);
 	state_load(&d);
-	d.on_ac = hw_on_ac(&d.hw);
+	d.on_ac = true;
+	d.power_known = hw_read_ac(&d.hw, &d.on_ac);
+	d.power_seen = d.power_known;
+	if (!d.power_known)
+		vlog(LOG_WARN, "power source unavailable at startup, using AC policy until detected");
 	d.st.mode = power_mode(&d, d.on_ac);
 	d.pct = -1;
 
@@ -696,7 +721,7 @@ int main(int argc, char **argv)
 		goto fail;
 	sd_event_set_watchdog(d.ev, true);	/* systemd watchdog ping (WatchdogSec) from the event loop */
 
-	vlog(LOG_INFO, "started: %s, mode \"%s\"", d.on_ac ? "on AC" : "on battery", vx_mode_name(d.st.mode));
+	vlog(LOG_INFO, "started: %s, mode \"%s\"", !d.power_known ? "power unknown" : d.on_ac ? "on AC" : "on battery", vx_mode_name(d.st.mode));
 	sd_notify(0, "READY=1\nSTATUS=Checking fan control");
 
 	r = sd_event_loop(d.ev);

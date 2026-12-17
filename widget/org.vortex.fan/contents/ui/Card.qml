@@ -35,7 +35,7 @@ Item {
             Item { Layout.fillWidth: true }
             Text {
                 visible: card.b.available
-                text: (card.b.onAC ? "on AC" : "on battery") + " · " + (card.b.percent >= 0 ? card.b.percent + " %" : "auto")
+                text: card.b.sourceText + " · " + (card.b.percent >= 0 ? card.b.percent + " %" : "auto")
                 color: Theme.textDim
                 font.family: Theme.textFont
                 font.pixelSize: 12

@@ -14,7 +14,9 @@ With `follow_power_profile = 1`, the service reads `ActiveProfile` from `org.fre
 | balanced | balance | 5 points |
 | performance | games | 10 points |
 
-Without a valid desktop profile, `mode_ac` and `mode_battery` apply. They default to games on AC and quiet on battery. Manual mode with a monitored NVMe sensor adds a minimum to the active power curve. Boost requests full speed for 120 seconds. Selecting `auto` clears any override. The next profile or power source change clears it too. Sleep cancels a timed boost.
+Without a valid desktop profile, `mode_ac` and `mode_battery` apply. They default to games on AC and quiet on battery. Manual mode with a monitored NVMe sensor adds a minimum to the active power curve. Boost requests full speed for 120 seconds. Selecting `auto` clears any override. The next profile or confirmed power source change clears it too. Sleep cancels a timed boost.
+
+If the Mains sensor is missing or invalid, `PowerSourceKnown` is false. The daemon keeps the last confirmed policy and uses the AC polling interval to check for recovery. Before the first valid reading it uses the AC policy. An unreadable sensor cannot cancel a fan override. When readings resume, the daemon compares them to the last confirmed source. `OnAC` retains its boolean interface for older clients.
 
 ## Cooling demand
 
@@ -49,7 +51,7 @@ Name and interface `org.vortex.Fan1`, path `/org/vortex/Fan1`. Root owns the nam
 | Properties | D-Bus type |
 |---|---|
 | Mode, ModeName, ModeAC, ModeBattery, PowerProfile, Control | s |
-| OnAC, Override, GpuActive | b |
+| OnAC, PowerSourceKnown, Override, GpuActive | b |
 | ManualPercent, BoostSeconds | u |
 | CpuTemp, GpuTemp, NvmeTemp | d |
 | Percent, NvmeFloor, CpuRpm, GpuRpm | i |

@@ -78,7 +78,7 @@ static const char *control_text(const char *c)
 static int status(sd_bus *bus)
 {
 	char *mode = NULL, *mac = NULL, *mbat = NULL, *ctl = NULL, *profile = NULL;
-	int on_ac = 0, gpu_active = 0, pct = -1, rpm_c = -1, rpm_g = -1, r;
+	int on_ac = 0, power_known = 1, gpu_active = 0, pct = -1, rpm_c = -1, rpm_g = -1, r;
 	double tc = -1, tg = -1, tn = -1;
 	int floor = -1, override = 0;
 	uint32_t manual = 0, remaining = 0;
@@ -95,6 +95,8 @@ static int status(sd_bus *bus)
 	get_basic(bus, "NvmeTemp", 'd', &tn);
 	get_basic(bus, "NvmeFloor", 'i', &floor);
 	get_basic(bus, "OnAC", 'b', &on_ac);
+	/* Older daemons only export OnAC. */
+	get_basic(bus, "PowerSourceKnown", 'b', &power_known);
 	get_basic(bus, "GpuActive", 'b', &gpu_active);
 	get_basic(bus, "Percent", 'i', &pct);
 	get_basic(bus, "ManualPercent", 'u', &manual);
@@ -106,7 +108,7 @@ static int status(sd_bus *bus)
 	printf("Mode:        %s", mode_name(mode));
 	if (!strcmp(mode, "manual"))
 		printf(" (%u %%)", manual);
-	printf("   [%s%s]\n", on_ac ? "on AC" : "on battery", override ? ", override" : "");
+	printf("   [%s%s]\n", !power_known ? "power source unknown" : on_ac ? "on AC" : "on battery", override ? ", override" : "");
 	if (profile && *profile)
 		printf("Desktop:     %s\n", profile);
 	else

@@ -139,8 +139,6 @@ int hw_discover(struct hw *h)
 		ret = -ENODEV;
 	if (find_entry("/sys/class/thermal", "thermal_zone", "type", "SE10", dir, sizeof(dir)))
 		snprintf(h->gpu_temp, sizeof(h->gpu_temp), "%.*s/temp", (int)sizeof(h->gpu_temp) - 6, dir);
-	if (find_entry("/sys/class/power_supply", "", "type", "Mains", dir, sizeof(dir)))
-		snprintf(h->ac, sizeof(h->ac), "%.*s/online", (int)sizeof(h->ac) - 8, dir);
 	find_rtx(h);
 	return ret;
 }
@@ -222,11 +220,22 @@ enum vx_nvme_status hw_read_nvme(struct hw *h, int *mc)
 	return count ? VX_NVME_OK : VX_NVME_ABSENT;
 }
 
-bool hw_on_ac(struct hw *h)
+bool hw_read_ac(struct hw *h, bool *on_ac)
 {
+	char dir[HW_PATH_MAX];
 	long v;
 
-	return !read_long(h->ac, &v) || v != 0;
+	/* Mains may appear after startup or resume. Keep its path across transient errors. */
+	if (!*h->ac) {
+		if (!find_entry("/sys/class/power_supply", "", "type", "Mains", dir, sizeof(dir)))
+			return false;
+		snprintf(h->ac, sizeof(h->ac), "%.*s/online", (int)sizeof(h->ac) - 8, dir);
+	}
+	/* Linux power_supply ABI: offline, fixed supply, programmable supply. */
+	if (!read_long(h->ac, &v) || v < 0 || v > 2)
+		return false;
+	*on_ac = v != 0;
+	return true;
 }
 
 bool hw_gpu_active(struct hw *h)

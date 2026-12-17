@@ -22,6 +22,8 @@ QtObject {
     readonly property string mode: v(p.Mode, "")
     readonly property string control: v(p.Control, "")
     readonly property bool onAC: v(p.OnAC, true)
+    readonly property string sourceText: !v(p.PowerSourceKnown, true) ? "power source unknown" :
+                                         onAC ? "on AC" : "on battery"
     readonly property int percent: v(p.Percent, -1)
     readonly property int manualPercent: v(p.ManualPercent, 50)
     readonly property real cpuTemp: v(p.CpuTemp, -1)
@@ -71,7 +73,7 @@ QtObject {
         }
     }
     readonly property string tooltip: available
-        ? modeName(mode) + " · " + (onAC ? "on AC" : "on battery") + "\n" + statusText
+        ? modeName(mode) + " · " + sourceText + "\n" + statusText
         : statusText
 
     // Graph history: collected only while the card is open

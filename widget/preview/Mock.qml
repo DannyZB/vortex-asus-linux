@@ -6,6 +6,7 @@ QtObject {
     property string mode: "manual"
     property string control: "manual"
     property bool onAC: false
+    readonly property string sourceText: onAC ? "on AC" : "on battery"
     property int nvmeFloor: 0
     property int percent: 35
     property int manualPercent: 35

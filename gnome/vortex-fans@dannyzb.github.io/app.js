@@ -142,7 +142,8 @@ function openWindow(app) {
         }
         minimum.subtitle = s?.Mode === 'manual' ? s.ManualPercent + (fixed ? '% fixed' : '% minimum') :
             boosting ? 'Boost active' : ready ? 'Automatic' : 'Unavailable';
-        title.subtitle = s ? (s.OnAC ? 'Plugged in' : 'On battery') + '  ·  ' +
+        title.subtitle = s ? (s.PowerSourceKnown === false ? 'Power source unknown' :
+            s.OnAC ? 'Plugged in' : 'On battery') + '  ·  ' +
             (s.GpuActive ? 'RTX ' + temp(s.GpuTemp) : 'RTX asleep') : 'Offline';
         reason.label = s ? stateLabel(s) : 'Fan service offline';
         reason.css_classes = warning(s) || !s ? ['heading', 'warning'] : ['heading'];

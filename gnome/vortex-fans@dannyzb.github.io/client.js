@@ -45,7 +45,7 @@ export class FanClient {
                 this._signal = bus.signal_subscribe(owner, PROPS, 'PropertiesChanged', PATH, BUS,
                     Gio.DBusSignalFlags.NONE, (_b, _s, _p, _i, _m, args) => {
                         const changes = args.recursiveUnpack()[1];
-                        if (['Mode', 'OnAC', 'PowerProfile', 'Control'].some(k => k in changes))
+                        if (['Mode', 'OnAC', 'PowerSourceKnown', 'PowerProfile', 'Control'].some(k => k in changes))
                             this.refresh();
                     });
                 this.refresh();
