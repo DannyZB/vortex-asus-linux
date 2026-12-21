@@ -62,7 +62,7 @@ static const char *control_text(const char *c)
 	if (!strcmp(c, "curve")) return "CPU/GPU curve";
 	if (!strcmp(c, "nvme")) return "NVMe curve";
 	if (!strcmp(c, "nvme-fail")) return "NVMe unavailable, requesting full cooling";
-	if (!strcmp(c, "write-fail")) return "driver write failed, requesting EC control";
+	if (!strcmp(c, "write-fail")) return "fan command failed, actual duty unconfirmed";
 	if (!strcmp(c, "manual")) return "manual";
 	if (!strcmp(c, "max")) return "max";
 	if (!strcmp(c, "boost")) return "temporary boost";
@@ -130,9 +130,9 @@ static int status(sd_bus *bus)
 		printf("GPU:         not used (%s)", gpu_active ? "read failed" : "RTX asleep");
 	printf(", fan %d RPM\n", rpm_g);
 	if (tn >= 0)
-		printf("NVMe:        %.1f °C composite, minimum %d %% on both fans\n", tn, floor);
+		printf("NVMe:        %.1f °C composite, requested minimum %d %% on both fans\n", tn, floor);
 	else if (floor > 0)
-		printf("NVMe:        sensor unavailable, minimum %d %%\n", floor);
+		printf("NVMe:        sensor unavailable, requested minimum %d %%\n", floor);
 	free(mode); free(mac); free(mbat); free(ctl); free(profile);
 	return 0;
 }

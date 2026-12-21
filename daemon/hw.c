@@ -279,7 +279,7 @@ static int set_pwm(struct hw *h, int pwm)
 		return -EINVAL;
 	snprintf(val, sizeof(val), "%d", pwm);
 	for (ch = 1; ch <= 2; ch++) {
-		/* PWM first (the module caches it and counts it as a heartbeat), then manual mode if it was dropped */
+		/* PWM first. The module caches it and counts it as a heartbeat. */
 		snprintf(attr, sizeof(attr), "pwm%d", ch);
 		ret = write_attr(h, attr, val);
 		if (ret)
@@ -287,9 +287,11 @@ static int set_pwm(struct hw *h, int pwm)
 		if (h->dry_run)
 			continue;
 		snprintf(path, sizeof(path), "%s/pwm%d_enable", h->hwmon, ch);
-		if (!read_long(path, &en))
+		/* A watchdog release can clear the cached enable even when the EC
+		 * did not answer. Release both channels before any new takeover. */
+		if (!read_long(path, &en) || en != (h->control == HW_MANUAL ? 1 : 2))
 			return -EIO;
-		if (en != 1) {
+		if (en == 2) {
 			snprintf(attr, sizeof(attr), "pwm%d_enable", ch);
 			ret = write_attr(h, attr, "1");
 			if (ret)
@@ -331,8 +333,10 @@ int hw_apply(struct hw *h, int pct)
 		return h->control == HW_FIRMWARE ? 0 : hw_release(h);
 	if (pct < 0 || pct > 100)
 		return -EINVAL;
-	/* Also covers startup, resume and rediscovery after a module reload. */
-	if (h->control == HW_UNVERIFIED) {
+	/* A successful release on a previous tick does not establish that
+	 * the EC still responds. Verify both flags on the takeover tick,
+	 * including after a transient recovery. Steady manual updates skip it. */
+	if (h->control != HW_MANUAL) {
 		ret = hw_release(h);
 		if (ret)
 			return ret;

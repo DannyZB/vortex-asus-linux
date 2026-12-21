@@ -552,7 +552,24 @@ static void test_controller_handoff(void)
 	CHECK(hw_apply(&h, VX_OUT_AUTO) == -EIO && h.control == HW_UNVERIFIED, "truncated readback");
 	put_attr("device/ec_manual", "cpu=0 gpu=0\n");
 	CHECK(!hw_apply(&h, VX_OUT_AUTO) && h.control == HW_FIRMWARE, "firmware control verified");
+	/* One good handoff during a USB-C dropout, then the EC times out
+	 * again before the next tick. No new PWM or manual enable is safe. */
+	put_attr("device/ec_manual", "cpu=-110 gpu=-110\n");
+	CHECK(hw_apply(&h, 60) == -EIO && h.control == HW_UNVERIFIED, "expired handoff must be verified again");
+	CHECK(attr_value("pwm1") == 255 && attr_value("pwm2") == 0 &&
+	      attr_value("pwm1_enable") == 2 && attr_value("pwm2_enable") == 2, "no takeover on stale handoff");
+	put_attr("device/ec_manual", "cpu=0 gpu=0\n");
+	CHECK(!hw_apply(&h, VX_OUT_AUTO) && h.control == HW_FIRMWARE, "release-only retry");
 	CHECK(!hw_apply(&h, 60) && attr_value("pwm1") == 153 && attr_value("pwm2") == 153, "fresh duty after recovery");
+
+	/* The kernel watchdog may drop manual mode between daemon ticks. */
+	put_attr("pwm2_enable", "2");
+	put_attr("device/ec_manual", "cpu=0 gpu=-110\n");
+	CHECK(hw_apply(&h, 60) == -EIO && h.control == HW_UNVERIFIED, "detect lost second channel");
+	CHECK(attr_value("pwm1_enable") == 2 && attr_value("pwm2_enable") == 2, "request both channels back in auto");
+	put_attr("device/ec_manual", "cpu=0 gpu=0\n");
+	CHECK(!hw_apply(&h, VX_OUT_AUTO) && !hw_apply(&h, 80) && h.control == HW_MANUAL,
+	      "both channels recover after watchdog release");
 	CHECK(!hw_apply(&h, VX_OUT_AUTO) && h.control == HW_FIRMWARE, "CPU sensor loss returns to auto");
 	CHECK(unlink("pwm1_enable") == 0, "simulate missing first channel");
 	put_attr("pwm2_enable", "1");

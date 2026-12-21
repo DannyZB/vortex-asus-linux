@@ -23,7 +23,7 @@ If fan writes time out, check `journalctl -b -u vortexd` and `journalctl -kb -g 
 
 ## Automatic protections
 
-At startup, after resume and after an uncertain handoff, the daemon requests firmware mode and checks both `ec_manual` flags before applying a manual demand. On a partial write it immediately requests firmware mode for both fans. It keeps sensor reporting available between attempts and waits at least two seconds after a failure. If handoff is still unconfirmed, the next attempt only requests firmware control. After confirmation, the next control cycle uses current temperatures. Repeated controller errors no longer trigger a daemon exit every five attempts.
+At startup, after resume and after an uncertain handoff, the daemon requests firmware mode and checks both `ec_manual` flags before applying a manual demand. On a partial write it immediately requests firmware mode for both fans. It keeps sensor reporting available between attempts and waits at least two seconds after a failure. If handoff is still unconfirmed, the next attempt only requests firmware control. On the next request for manual control, the daemon checks both flags again before applying the current cooling demand. A brief return to firmware control during a power interruption can be followed by another timeout. If the driver drops either manual enable during normal operation, the daemon requests firmware control for both fans and follows the same recovery path. Repeated controller errors no longer trigger a daemon exit every five attempts.
 
 This behavior requires the Vortex driver with the `ec_manual` attribute. It cannot repair an unresponsive controller.
 
