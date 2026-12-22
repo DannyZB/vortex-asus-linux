@@ -21,6 +21,14 @@ If a flag stays set or cannot be read, avoid further manual writes. Check `journ
 
 If fan writes time out, check `journalctl -b -u vortexd` and `journalctl -kb -g vortex_ec`. A running daemon alone cannot confirm control. On earlier versions, a nonzero return value on a “fans handed back” line means the request failed. The driver initializes its log field to 238 before reading the EC. With a negative return code that value means unknown.
 
+## Controller unavailable at boot
+
+Check `journalctl -kb -g vortex_ec`. A HealthyTable timeout (error `-110`) can leave RPM readings working while speed control is unavailable. On version `0.3.1.mv1`, this can remove the PWM files for the entire boot. Restarting the daemon cannot create those files.
+
+With `0.3.1.mv2`, a supported controller that times out keeps its control files. Reads and manual requests return an error until the driver checks the table and both flags and confirms firmware control. The daemon's next request for firmware mode after the two-second backoff retries that check. Without the daemon there is no new polling loop. A busy port, an unexpected fan count or an incompatible protocol does not permit manual control. Resume also requires a fresh check.
+
+A `controller verified` message establishes a successful handoff at that instant. Check `vortex status` for current control and both RPMs before resuming work.
+
 ## Automatic protections
 
 At startup, after resume and after an uncertain handoff, the daemon requests firmware mode and checks both `ec_manual` flags before applying a manual demand. On a partial write it immediately requests firmware mode for both fans. It keeps sensor reporting available between attempts and waits at least two seconds after a failure. If handoff is still unconfirmed, the next attempt only requests firmware control. On the next request for manual control, the daemon checks both flags again before applying the current cooling demand. A brief return to firmware control during a power interruption can be followed by another timeout. If the driver drops either manual enable during normal operation, the daemon requests firmware control for both fans and follows the same recovery path. Repeated controller errors no longer trigger a daemon exit every five attempts.

@@ -54,10 +54,10 @@ For a fresh install from this branch, check that the running kernel’s developm
 ```sh
 sudo dnf install dkms kernel-devel-matched "kernel-devel-$(uname -r)" gcc make systemd-devel pkgconf-pkg-config
 test -f "/usr/src/kernels/$(uname -r)/Makefile"
-sudo install -d /usr/src/vortex_ec-0.3.1.mv1
-sudo install -m 0644 kernel/{Kbuild,Makefile,dkms.conf,vortex_ec.c} /usr/src/vortex_ec-0.3.1.mv1/
-sudo dkms add vortex_ec/0.3.1.mv1
-sudo dkms install -j 1 vortex_ec/0.3.1.mv1
+sudo install -d /usr/src/vortex_ec-0.3.1.mv2
+sudo install -m 0644 kernel/{Kbuild,Makefile,dkms.conf,vortex_ec.c,vortex_control.h} /usr/src/vortex_ec-0.3.1.mv2/
+sudo dkms add vortex_ec/0.3.1.mv2
+sudo dkms install -j 1 vortex_ec/0.3.1.mv2
 sudo modprobe vortex_ec
 sudo cat /sys/devices/platform/vortex_ec/ec_manual
 ```
@@ -116,7 +116,7 @@ sudo make -C daemon uninstall
 sudo systemctl daemon-reload
 sudo rm -f /etc/modules-load.d/vortex_ec.conf
 sudo modprobe -r vortex_ec
-sudo dkms remove vortex_ec/0.3.1.mv1 --all
+sudo dkms remove vortex_ec/0.3.1.mv2 --all
 ```
 
 This leaves the source directory, configuration and saved manual percentage in place.

@@ -22,8 +22,10 @@
  * In manual mode the current PWM is re-sent to the EC every 30 s (select → manual 1 → PWM, like Windows),
  * even if unchanged. If the EC was left in manual mode from a previous run, the module returns it to auto on load.
  *
- * Until someone enables manual mode the module writes nothing to the EC except the fan select on load
- * (leftover manual-mode check) and when ec_manual is read.
+ * Both on load and after resume, control requires an exact table and both manual flags.
+ * A timeout leaves RPM available. Requests for firmware mode can retry that check.
+ * Reading ec_manual and checking the table use the fan selector. Any leftover manual
+ * override is released and both flags are checked again before manual control is allowed.
  *
  * EC commands go only through the EC's second interface, AEI 0x25C/0x25D, with the same byte sequence as the
  * vendor driver (docs/hardware.md). Allow-lists: read 0xBB [50], 0xDD [02 30|31 00], XRAM 0x80 [hi lo];
@@ -62,11 +64,11 @@
 #include <linux/thermal.h>
 #include <linux/suspend.h>
 #include <linux/reboot.h>
+#include "vortex_control.h"
 
 /* ---- EC RAM window (RPM) ---- */
 #define VORTEX_WIN_PHYS		0xFE0D03E8UL
 #define VORTEX_WIN_LEN		4
-#define VORTEX_FANS		2
 #define VORTEX_GLK_TIMEOUT_MS	100
 #define VORTEX_TACH_K		2155700U	/* RPM = K / period (docs/hardware.md) */
 
@@ -120,13 +122,13 @@ static DEFINE_MUTEX(aei_lock);
 struct vortex {
 	struct device *dev;
 	void __iomem *win;
-	bool ctl_ok;			/* ports acquired, EC responds */
+	struct vortex_control control;	/* protected by ctl after registration */
+	unsigned long retry_after;
 
 	struct mutex ctl;		/* state + EC command sequences */
 	bool manual[VORTEX_FANS];
 	u8 pwm[VORTEX_FANS];
 	bool written;			/* 0x31/0x35 was written → return to auto on exit/sleep */
-	bool blocked;			/* sleep or shutdown: do not enable manual mode */
 	unsigned long last_pulse;
 	unsigned long last_verify;
 	unsigned long last_apply[VORTEX_FANS];	/* last time PWM was sent to the EC */
@@ -137,7 +139,7 @@ struct vortex {
 	struct delayed_work watch_work;
 	struct notifier_block pm_nb;
 	struct notifier_block reboot_nb;
-	bool notifiers;
+	bool registered;		/* ports owned, PM and reboot hooks installed */
 };
 
 static struct platform_device *vortex_pdev;
@@ -695,6 +697,8 @@ static int vortex_release_locked(struct vortex *v, const char *why)
 	if (!v->written)
 		return 0;
 	if (vortex_release_once(v, why) && vortex_release_once(v, "retry")) {
+		v->control.error = -EIO;
+		v->retry_after = jiffies + 2 * HZ;
 		dev_crit(v->dev, "WARNING: manual mode may still be active. See docs/recovery.md\n");
 		return -EIO;
 	}
@@ -706,11 +710,14 @@ static int vortex_release_locked(struct vortex *v, const char *why)
 static void vortex_release_final(struct vortex *v, const char *why)
 {
 	mutex_lock(&v->ctl);
-	v->blocked = true;
+	v->control.blocked = true;
 	mutex_unlock(&v->ctl);
 	cancel_delayed_work_sync(&v->watch_work);
 	mutex_lock(&v->ctl);
-	vortex_release_locked(v, why);
+	if (!v->control.error)
+		vortex_release_locked(v, why);
+	else if (v->written && vortex_recheck(&v->control, v))
+		dev_crit(v->dev, "%s: could not confirm firmware control\n", why);
 	mutex_unlock(&v->ctl);
 }
 
@@ -734,7 +741,7 @@ static void vortex_watch_fn(struct work_struct *w)
 	u8 mode;
 
 	mutex_lock(&v->ctl);
-	if (v->blocked || !vortex_any_manual(v))
+	if (v->control.blocked || !vortex_any_manual(v))
 		goto out;
 
 	ret = thermal_zone_get_temp(v->tz, &mc);
@@ -794,7 +801,8 @@ static int vortex_pm_cb(struct notifier_block *nb, unsigned long ev, void *unuse
 	case PM_POST_HIBERNATION:
 	case PM_POST_RESTORE:
 		mutex_lock(&v->ctl);
-		v->blocked = false;	/* the service will re-enable its mode itself */
+		vortex_resume_control(&v->control);
+		v->retry_after = jiffies;
 		mutex_unlock(&v->ctl);
 		break;
 	}
@@ -827,6 +835,38 @@ static struct thermal_zone_device *vortex_get_tz(struct vortex *v)
 	return v->tz;
 }
 
+static int vortex_fan_count(struct vortex *v, u8 *count)
+{
+	lockdep_assert_held(&v->ctl);
+	return ht_read(HT_ITEM_COUNT, count);
+}
+
+static int vortex_handoff(struct vortex *v, bool manual)
+{
+	if (manual) {
+		dev_warn(v->dev, "found a manual override, returning both fans to auto\n");
+		v->written = true;
+	}
+	return vortex_release_locked(v, "controller check");
+}
+
+/* Limit from completion so the second channel cannot repeat a failed probe. */
+static void vortex_checked(struct vortex *v, int previous, int result)
+{
+	v->retry_after = jiffies + 2 * HZ;
+	if (!result)
+		dev_info(v->dev, "controller verified, both fans in firmware mode\n");
+	else if (result != previous)
+		dev_warn(v->dev, "controller check failed (%d), manual control disabled\n", result);
+}
+
+/* hwmon creates attributes once. Keep the endpoints stable after a timeout. */
+static int vortex_control_locked(struct vortex *v, bool request_auto)
+{
+	lockdep_assert_held(&v->ctl);
+	return vortex_access(&v->control, v, request_auto, time_after_eq(jiffies, v->retry_after));
+}
+
 static int vortex_set_enable(struct vortex *v, int ch, long val)
 {
 	int mc = 0, ret;
@@ -836,6 +876,9 @@ static int vortex_set_enable(struct vortex *v, int ch, long val)
 		return -EINVAL;
 
 	mutex_lock(&v->ctl);
+	ret = vortex_control_locked(v, val == ENABLE_AUTO);
+	if (ret)
+		goto out;
 	v->last_pulse = jiffies;
 	if (val == ENABLE_AUTO) {
 		ret = 0;
@@ -859,10 +902,6 @@ static int vortex_set_enable(struct vortex *v, int ch, long val)
 		goto out;
 	}
 
-	if (v->blocked) {
-		ret = -EBUSY;
-		goto out;
-	}
 	if (!vortex_get_tz(v) || thermal_zone_get_temp(v->tz, &mc) || mc >= CPU_LIMIT_MC) {
 		ret = -EBUSY;		/* no working sensor or at the limit: auto only */
 		goto out;
@@ -896,6 +935,9 @@ static int vortex_set_pwm(struct vortex *v, int ch, long val)
 		return -EINVAL;
 
 	mutex_lock(&v->ctl);
+	ret = vortex_control_locked(v, false);
+	if (ret)
+		goto out;
 	v->last_pulse = jiffies;
 	if (v->manual[ch] && v->pwm[ch] == val)
 		goto out;		/* unchanged: do not write to the EC */
@@ -903,10 +945,6 @@ static int vortex_set_pwm(struct vortex *v, int ch, long val)
 	v->pwm_since[ch] = jiffies;
 	if (!v->manual[ch])
 		goto out;
-	if (v->blocked) {
-		ret = -EBUSY;
-		goto out;
-	}
 	ret = ht_apply(v, ch);
 	if (ret) {
 		dev_err(v->dev, "%s fan: write error %d, returning to auto\n", fan_name[ch], ret);
@@ -926,7 +964,7 @@ static umode_t vortex_is_visible(const void *data, enum hwmon_sensor_types type,
 
 	if (type == hwmon_fan && (attr == hwmon_fan_input || attr == hwmon_fan_label))
 		return 0444;
-	if (type == hwmon_pwm && v->ctl_ok && (attr == hwmon_pwm_input || attr == hwmon_pwm_enable))
+	if (type == hwmon_pwm && v->registered && (attr == hwmon_pwm_input || attr == hwmon_pwm_enable))
 		return 0644;
 	return 0;
 }
@@ -939,13 +977,18 @@ static int vortex_read(struct device *dev, enum hwmon_sensor_types type,
 	if (type == hwmon_fan && attr == hwmon_fan_input)
 		return vortex_read_rpm(v, channel, val);
 	if (type == hwmon_pwm) {
+		int ret;
+
 		mutex_lock(&v->ctl);
-		if (attr == hwmon_pwm_input)
-			*val = v->pwm[channel];
-		else
-			*val = v->manual[channel] ? ENABLE_MANUAL : ENABLE_AUTO;
+		ret = vortex_control_locked(v, false);
+		if (!ret) {
+			if (attr == hwmon_pwm_input)
+				*val = v->pwm[channel];
+			else
+				*val = v->manual[channel] ? ENABLE_MANUAL : ENABLE_AUTO;
+		}
 		mutex_unlock(&v->ctl);
-		return 0;
+		return ret;
 	}
 	return -EOPNOTSUPP;
 }
@@ -955,7 +998,7 @@ static int vortex_write(struct device *dev, enum hwmon_sensor_types type,
 {
 	struct vortex *v = dev_get_drvdata(dev);
 
-	if (type != hwmon_pwm || !v->ctl_ok)
+	if (type != hwmon_pwm || !v->registered)
 		return -EOPNOTSUPP;
 	if (attr == hwmon_pwm_input)
 		return vortex_set_pwm(v, channel, val);
@@ -997,10 +1040,15 @@ static ssize_t keepalive_store(struct device *dev, struct device_attribute *a,
 			       const char *buf, size_t count)
 {
 	struct vortex *v = dev_get_drvdata(dev);
+	int ret;
 
 	mutex_lock(&v->ctl);
-	v->last_pulse = jiffies;
+	ret = vortex_control_locked(v, false);
+	if (!ret)
+		v->last_pulse = jiffies;
 	mutex_unlock(&v->ctl);
+	if (ret)
+		return ret;
 	return count;
 }
 static DEVICE_ATTR_WO(keepalive);
@@ -1014,7 +1062,7 @@ static umode_t vortex_hwmon_attr_visible(struct kobject *kobj, struct attribute 
 {
 	struct vortex *v = dev_get_drvdata(kobj_to_dev(kobj));
 
-	return v->ctl_ok ? a->mode : 0;
+	return v->registered ? a->mode : 0;
 }
 
 static const struct attribute_group vortex_hwmon_group = {
@@ -1033,12 +1081,13 @@ static ssize_t ec_manual_show(struct device *dev, struct device_attribute *a, ch
 	struct vortex *v = dev_get_drvdata(dev);
 	u8 m[VORTEX_FANS] = { 0xEE, 0xEE };
 	int r[VORTEX_FANS] = { -ENODEV, -ENODEV };
-	int ch;
+	int ch, ret;
 
-	if (v->ctl_ok) {
+	if (v->registered) {
 		mutex_lock(&v->ctl);
+		ret = vortex_control_locked(v, false);
 		for (ch = 0; ch < VORTEX_FANS; ch++)
-			r[ch] = ht_get_manual(v, ch, &m[ch]);
+			r[ch] = ret ? ret : ht_get_manual(v, ch, &m[ch]);
 		mutex_unlock(&v->ctl);
 	}
 	return sysfs_emit(buf, "cpu=%d gpu=%d\n", r[0] ? r[0] : m[0], r[1] ? r[1] : m[1]);
@@ -1061,47 +1110,27 @@ ATTRIBUTE_GROUPS(vortex);
 
 /* ================= platform driver ================= */
 
-/* Ports, EC response, CPU sensor. If anything is wrong, the module only reads RPM. */
+/* Port ownership is permanent for this device. A controller timeout is not. */
 static bool vortex_init_control(struct vortex *v)
 {
 	struct device *dev = v->dev;
-	u8 cnt = 0, mode;
-	int ch, ret;
-	bool left = false;
+	int ret;
 
 	if (!devm_request_region(dev, AEI_DATA, 2, "vortex_ec AEI")) {
-		dev_warn(dev, "ports 0x25C-0x25D busy; RPM read-only\n");
+		dev_warn(dev, "ports 0x25C-0x25D busy, RPM read-only\n");
 		return false;
 	}
-	if (!vortex_get_tz(v))
-		dev_info(dev, "no x86_pkg_temp sensor yet; manual mode will become available once it appears\n");
-	ret = ht_read(HT_ITEM_COUNT, &cnt);
-	if (ret || cnt != VORTEX_FANS) {
-		dev_warn(dev, "HealthyTable: %u fans (ret %d); RPM read-only\n", cnt, ret);
-		return false;
-	}
-	/* Was manual mode left on from last time (e.g. after a hard power-off)? */
 	mutex_lock(&v->ctl);
-	for (ch = 0; ch < VORTEX_FANS; ch++) {
-		mode = 0xEE;
-		ret = ht_get_manual(v, ch, &mode);
-		if (ret) {
-			mutex_unlock(&v->ctl);
-			dev_warn(dev, "cannot read the manual flag (ret %d); RPM read-only\n", ret);
-			return false;
-		}
-		left |= mode != 0;
-	}
-	if (left) {
-		dev_warn(dev, "EC was left in manual mode from last time; returning to auto\n");
-		v->written = true;
-		if (vortex_release_locked(v, "on load")) {
-			mutex_unlock(&v->ctl);
-			return false;
-		}
-	}
+	if (!vortex_get_tz(v))
+		dev_info(dev, "waiting for x86_pkg_temp before permitting manual mode\n");
+	v->control.error = -EAGAIN;
+	v->retry_after = jiffies;
+	ret = vortex_control_locked(v, true);
 	mutex_unlock(&v->ctl);
-	return true;
+	if (!ret || vortex_pending(ret))
+		return true;
+	dev_warn(dev, "HealthyTable rejected (%d), RPM read-only\n", ret);
+	return false;
 }
 
 static int vortex_probe(struct platform_device *pdev)
@@ -1110,6 +1139,7 @@ static int vortex_probe(struct platform_device *pdev)
 	struct device *hw;
 	struct vortex *v;
 	long rpm[VORTEX_FANS];
+	bool ready = false;
 	int ch, ret;
 
 	v = devm_kzalloc(dev, sizeof(*v), GFP_KERNEL);
@@ -1132,8 +1162,8 @@ static int vortex_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, ret, "cannot read the EC window (%s)\n", fan_name[ch]);
 	}
 
-	v->ctl_ok = vortex_init_control(v);
-	if (v->ctl_ok) {
+	if (vortex_init_control(v)) {
+		ready = !v->control.error;
 		v->pm_nb.notifier_call = vortex_pm_cb;
 		v->reboot_nb.notifier_call = vortex_reboot_cb;
 		ret = register_pm_notifier(&v->pm_nb);
@@ -1144,22 +1174,22 @@ static int vortex_probe(struct platform_device *pdev)
 			unregister_pm_notifier(&v->pm_nb);
 			return ret;
 		}
-		v->notifiers = true;
+		v->registered = true;
 	}
 
 	hw = devm_hwmon_device_register_with_info(dev, "vortex", v, &vortex_chip, vortex_hwmon_groups);
 	if (IS_ERR(hw)) {
-		if (v->notifiers) {
+		if (v->registered) {
 			unregister_reboot_notifier(&v->reboot_nb);
 			unregister_pm_notifier(&v->pm_nb);
-			v->notifiers = false;
+			v->registered = false;
 		}
 		return PTR_ERR(hw);
 	}
 
-	vortex_unclamp_start(v->ctl_ok);
-	dev_info(dev, "CPU fan %ld, GPU fan %ld RPM; control: %s\n", rpm[0], rpm[1],
-		 v->ctl_ok ? "available (EC auto until the service enables manual mode)" : "none, read-only");
+	vortex_unclamp_start(ready);
+	dev_info(dev, "CPU fan %ld, GPU fan %ld RPM, control %s\n", rpm[0], rpm[1],
+		 ready ? "available" : v->registered ? "pending firmware check" : "read-only");
 	return 0;
 }
 
@@ -1168,7 +1198,7 @@ static void vortex_remove(struct platform_device *pdev)
 	struct vortex *v = platform_get_drvdata(pdev);
 
 	vortex_unclamp_stop();
-	if (!v || !v->notifiers)
+	if (!v || !v->registered)
 		return;
 	vortex_release_final(v, "module unload");
 	unregister_reboot_notifier(&v->reboot_nb);
@@ -1228,6 +1258,6 @@ module_exit(vortex_exit);
 
 MODULE_AUTHOR("Timur Mirzoev");
 MODULE_DESCRIPTION("Vortex: fan control for ASUS Vivobook Pro 15 N6506MJ and N6506MV");
-MODULE_VERSION("0.3.1.mv1");
+MODULE_VERSION("0.3.1.mv2");
 MODULE_SOFTDEP("pre: x86_pkg_temp_thermal");	/* CPU sensor first, when loaded by modprobe */
 MODULE_LICENSE("GPL");

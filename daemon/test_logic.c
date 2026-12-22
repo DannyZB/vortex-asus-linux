@@ -9,6 +9,7 @@
 #include "config.h"
 #include "hw.h"
 #include "logic.h"
+#include "../kernel/vortex_control.h"
 
 static int failures, checks;
 
@@ -579,8 +580,105 @@ static void test_controller_handoff(void)
 	      !rmdir("device") && !chdir("..") && !rmdir(dir), "clean up hwmon fixture");
 }
 
+/* Exercise the driver's own handshake without opening a device. */
+struct vortex {
+	unsigned char count, mode[VORTEX_FANS];
+	int table_error, flag_error[VORTEX_FANS], restore_error;
+	int probes, reads[VORTEX_FANS], handoffs, restores, checks;
+};
+
+static void vortex_checked(struct vortex *v, int previous, int result)
+{
+	(void)previous;
+	(void)result;
+	v->checks++;
+}
+
+static int vortex_fan_count(struct vortex *v, unsigned char *count)
+{
+	v->probes++;
+	*count = v->count;
+	return v->table_error;
+}
+
+static int ht_get_manual(struct vortex *v, int ch, unsigned char *mode)
+{
+	v->reads[ch]++;
+	*mode = v->mode[ch];
+	return v->flag_error[ch];
+}
+
+static int vortex_handoff(struct vortex *v, bool manual)
+{
+	v->handoffs++;
+	if (!manual)
+		return 0;
+	v->restores++;
+	if (v->restore_error)
+		return v->restore_error;
+	v->mode[0] = v->mode[1] = 0;
+	return 0;
+}
+
+static void test_driver_discovery(void)
+{
+	struct vortex v = { .count = VORTEX_FANS, .table_error = -ETIMEDOUT };
+	struct vortex_control gate = { .error = -EAGAIN };
+
+	CHECK(vortex_access(&gate, &v, true, true) == -ETIMEDOUT && v.probes == 1 &&
+	      v.reads[0] == 0 && v.handoffs == 0, "boot timeout cannot select or enable either fan");
+	v.table_error = 0;
+	CHECK(vortex_access(&gate, &v, false, true) == -ETIMEDOUT &&
+	      vortex_access(&gate, &v, true, false) == -ETIMEDOUT && v.probes == 1,
+	      "manual, keepalive, reads and the second release during backoff cannot retry");
+	v.mode[0] = 1;
+	v.flag_error[1] = -ETIMEDOUT;
+	CHECK(vortex_access(&gate, &v, true, true) == -ETIMEDOUT && v.handoffs == 0,
+	      "one readable flag is insufficient");
+	v.flag_error[1] = 0;
+	v.restore_error = -EIO;
+	CHECK(vortex_access(&gate, &v, true, true) == -EIO && v.restores == 1 &&
+	      vortex_access(&gate, &v, false, true) == -EIO, "failed return to firmware stays pending");
+	v.restore_error = 0;
+	CHECK(!vortex_access(&gate, &v, true, true) && v.restores == 2 && v.mode[0] == 0 &&
+	      v.reads[0] == 3 && v.reads[1] == 3, "recovery checks both channels and clears stale manual state");
+	CHECK(!vortex_access(&gate, &v, false, true) && !vortex_access(&gate, &v, true, true) &&
+	      v.probes == 4 && v.checks == 4, "verified control does not poll the table on every heartbeat");
+
+	gate.blocked = true;
+	CHECK(vortex_access(&gate, &v, true, true) == -EBUSY &&
+	      vortex_access(&gate, &v, false, true) == -EBUSY && v.probes == 4, "sleep blocks EC access");
+	vortex_resume_control(&gate);
+	CHECK(vortex_access(&gate, &v, false, true) == -EAGAIN && v.probes == 4,
+	      "resume invalidates the pre-sleep handshake");
+	CHECK(!vortex_access(&gate, &v, true, true) && v.probes == 5 && v.restores == 2,
+	      "clean resume checks flags without an unnecessary release write");
+	vortex_resume_control(&gate);
+	v.count = 1;
+	CHECK(vortex_access(&gate, &v, true, true) == -EPROTO && v.handoffs == 3,
+	      "unexpected fan count denies control before selecting a fan");
+	v.count = VORTEX_FANS;
+	vortex_resume_control(&gate);
+	CHECK(vortex_access(&gate, &v, true, true) == -EPROTO && v.probes == 6,
+	      "protocol failure stays closed across resume");
+	gate.error = -EAGAIN;
+	v.flag_error[0] = -EPROTO;
+	CHECK(vortex_access(&gate, &v, true, true) == -EPROTO && v.reads[1] == 4 &&
+	      v.handoffs == 3, "invalid first flag prevents a handoff");
+	gate.blocked = true;
+	v.flag_error[0] = 0;
+	CHECK(vortex_recheck(&gate, &v) == -EPROTO && v.probes == 7 && v.checks == 7,
+	      "final release never retries an incompatible controller");
+	gate.error = -EIO;
+	v.mode[1] = 1;
+	CHECK(!vortex_recheck(&gate, &v) && !v.mode[1] && v.restores == 3 && gate.blocked &&
+	      vortex_access(&gate, &v, false, true) == -EBUSY,
+	      "a final retry can release an override without re-opening access during sleep");
+}
+
 int main(void)
 {
+	test_driver_discovery();
 	test_controller_handoff();
 	test_board_defaults();
 	test_curve();

@@ -25,7 +25,7 @@ vortexd: $(DAEMON_SRC) logic.h config.h hw.h
 vortex: vortex.c
 	$(CC) $(CFLAGS) $(HARDEN) vortex.c -o $@ $(LDHARDEN) $(SD_LIBS)
 
-test_logic: test_logic.c logic.c config.c hw.c logic.h config.h hw.h
+test_logic: test_logic.c logic.c config.c hw.c logic.h config.h hw.h ../kernel/vortex_control.h
 	$(CC) -std=c11 -D_GNU_SOURCE $(WARN) $(SAN) test_logic.c logic.c config.c hw.c -o $@
 
 test: test_logic
